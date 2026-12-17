@@ -10,7 +10,7 @@ import { useTilesStore } from '../stores/tiles';
 import { useExport } from './useExport';
 import { useToastsStore } from '../stores/toasts';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { openNewWindow } from '../lib/new-window';
+import { openNewWindow, windowNetworkOptions } from '../lib/new-window';
 import { open as openFileDialog, confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import {
@@ -1317,6 +1317,7 @@ export function useCommands(): Command[] {
         const label = `solomd-slideshow-${Date.now()}`;
         try {
           const win = new WebviewWindow(label, {
+            ...(await windowNetworkOptions()),
             url: '/?slideshow=1',
             title: 'SoloMD — Slideshow',
             width: 1200,

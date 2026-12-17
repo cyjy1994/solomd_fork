@@ -263,17 +263,15 @@ fn is_local_mode(cfg: &LtConfig) -> bool {
 // HTTP
 // ---------------------------------------------------------------------------
 
-static CLIENT: Lazy<Result<reqwest::Client, String>> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(5))
-        .user_agent(concat!("SoloMD/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("http client init failed: {e}"))
-});
-
-fn client() -> Result<&'static reqwest::Client, String> {
-    CLIENT.as_ref().map_err(|e| e.clone())
+fn client() -> Result<reqwest::Client, String> {
+    static CLIENT: Lazy<super::network_proxy::ClientCache> =
+        Lazy::new(super::network_proxy::ClientCache::default);
+    CLIENT.get(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(5))
+            .user_agent(concat!("SoloMD/", env!("CARGO_PKG_VERSION")))
+    })
 }
 
 /// Rolling one-minute window of public-API request instants.

@@ -78,7 +78,7 @@ pub fn quick_capture_open_inner(app: AppHandle) -> Result<(), String> {
             return Ok(());
         }
 
-        let win = WebviewWindowBuilder::new(
+        let builder = WebviewWindowBuilder::new(
             &app,
             CAPTURE_LABEL,
             WebviewUrl::App("index.html?quickCapture=1".into()),
@@ -90,9 +90,14 @@ pub fn quick_capture_open_inner(app: AppHandle) -> Result<(), String> {
         .always_on_top(true)
         .center()
         .skip_taskbar(true)
-        .focused(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .focused(true);
+        #[cfg(target_os = "linux")]
+        let builder = if let Some(url) = super::network_proxy::webview_proxy_snapshot() {
+            builder.proxy_url(url)
+        } else {
+            builder
+        };
+        let win = builder.build().map_err(|e| e.to_string())?;
 
         let _ = win.set_focus();
         Ok(())

@@ -39,9 +39,11 @@ jobs:
       - name: Build Windows MSI
         working-directory: app
         run: pnpm tauri build --bundles msi
-      - name: Test SOCKS Git transport and sync branch fallback
+      - name: Test application proxy, SOCKS Git transport and sync branch fallback
         working-directory: app/src-tauri
         run: |
+          cargo test --release --locked --lib network_proxy::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked --lib socks_git::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked --test github_sync_branch_test

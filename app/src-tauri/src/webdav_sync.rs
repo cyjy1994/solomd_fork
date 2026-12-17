@@ -4167,15 +4167,8 @@ static VAULT_KEY_CACHE: once_cell::sync::Lazy<Mutex<HashMap<String, [u8; 32]>>> 
 
 /// #758 / #761 — Shared pooled HTTP client so consecutive push/pull requests reuse
 /// keep-alive TLS connections instead of re-handshaking DNS+TCP+TLS on every sync.
-static SHARED_HTTP_CLIENT: once_cell::sync::Lazy<Result<reqwest::Client, String>> =
-    once_cell::sync::Lazy::new(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .user_agent("SoloMD-WebDAV/5.0")
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {e}"))
-    });
+static SHARED_HTTP_CLIENT: once_cell::sync::Lazy<super::network_proxy::ClientCache> =
+    once_cell::sync::Lazy::new(super::network_proxy::ClientCache::default);
 
 fn unlock_vault_manifest(
     manifest: &CloudVaultManifest,
@@ -4217,7 +4210,12 @@ fn unlock_vault_manifest(
 }
 
 fn build_client() -> Result<reqwest::Client, String> {
-    SHARED_HTTP_CLIENT.clone()
+    SHARED_HTTP_CLIENT.get(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .user_agent("SoloMD-WebDAV/5.0")
+    })
 }
 
 fn normalize_base_url(url: &str) -> String {

@@ -1,5 +1,12 @@
+import { invoke } from '@tauri-apps/api/core';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { windowChromeOptions } from './window-chrome-options';
+
+/** Linux uses a per-WebView proxy; Windows applies it to the whole app. */
+export async function windowNetworkOptions(): Promise<{ proxyUrl?: string }> {
+  const proxyUrl = await invoke<string | null>('proxy_window_url');
+  return proxyUrl ? { proxyUrl } : {};
+}
 
 /**
  * #280 — open a second SoloMD window.
@@ -14,7 +21,8 @@ import { windowChromeOptions } from './window-chrome-options';
  * Resolves once the window is created, or rejects with the reason it wasn't —
  * callers that can show a toast should.
  */
-export function openNewWindow(): Promise<void> {
+export async function openNewWindow(): Promise<void> {
+  const networkOptions = await windowNetworkOptions();
   return new Promise((resolve, reject) => {
     const label = `solomd-${Date.now()}`;
     let win: WebviewWindow;
@@ -25,6 +33,7 @@ export function openNewWindow(): Promise<void> {
         width: 1000,
         height: 700,
         ...windowChromeOptions(),
+        ...networkOptions,
       });
     } catch (e) {
       reject(e);

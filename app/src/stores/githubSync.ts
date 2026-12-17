@@ -301,14 +301,6 @@ export const useGithubSyncStore = defineStore('githubSync', {
       await invoke('crypto_decrypt_after_pull', { folder });
     },
 
-    async getProxy(): Promise<string> {
-      return await invoke<string>('proxy_get');
-    },
-
-    async setProxy(url: string): Promise<void> {
-      await invoke('proxy_set', { url });
-    },
-
     async enableEncryption(folder: string, passphrase: string): Promise<void> {
       await invoke('github_enable_encryption', { folder, passphrase });
       await this.refreshStatus(folder);

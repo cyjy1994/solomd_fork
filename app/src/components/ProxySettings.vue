@@ -1,21 +1,10 @@
 <script setup lang="ts">
-/**
- * v3.0 — Network proxy settings (global, ~/.solomd/proxy).
- *
- * Conceptually network-level, not GitHub-specific — covers any
- * libgit2-backed remote (GitHub / GitLab / Gitea / custom). Lives at
- * the top of the 同步 (Sync) category so users hitting "Operation
- * timed out" find it before they think to dig into a sub-panel.
- *
- * Applies to libgit2 transfers and GitHub REST requests, including
- * token verification and repository listing. AI / RAG are separate.
- */
+// App-owned network proxy. Uses the same saved setting as older fork builds.
+import { invoke } from '@tauri-apps/api/core';
 import { onMounted, ref } from 'vue';
-import { useGithubSyncStore } from '../stores/githubSync';
 import { useToastsStore } from '../stores/toasts';
 import { useI18n } from '../i18n';
 
-const sync = useGithubSyncStore();
 const toasts = useToastsStore();
 const { t } = useI18n();
 
@@ -24,7 +13,7 @@ const saving = ref(false);
 
 onMounted(async () => {
   try {
-    proxyUrl.value = await sync.getProxy();
+    proxyUrl.value = await invoke<string>('proxy_get');
   } catch {
     /* file may not exist yet — empty default is fine */
   }
@@ -33,7 +22,7 @@ onMounted(async () => {
 async function save() {
   saving.value = true;
   try {
-    await sync.setProxy(proxyUrl.value);
+    await invoke('proxy_set', { url: proxyUrl.value });
     toasts.success(
       proxyUrl.value.trim()
         ? t('githubSync.proxySavedToast')
@@ -53,7 +42,8 @@ async function save() {
     <div class="proxy__row">
       <input
         v-model="proxyUrl"
-        type="text"
+        type="password"
+        autocomplete="off"
         class="proxy__input"
         :placeholder="t('githubSync.proxyPlaceholder')"
         spellcheck="false"

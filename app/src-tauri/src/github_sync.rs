@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::network_proxy::{self, user_home_dir, ClientCache};
 use git2::{AutotagOption, FetchOptions, PushOptions, Repository, Signature};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -80,22 +81,6 @@ fn keyring_entry() -> Result<keyring::Entry, String> {
 /// just to render a green dot. The marker file moves that prompt off
 /// the read path; the keychain only gets touched on push / pull (which
 /// the user explicitly initiates and where the prompt is meaningful).
-fn user_home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
-        .or_else(|| {
-            if cfg!(target_os = "android") {
-                let p = std::path::PathBuf::from("/data/user/0/app.solomd/files");
-                if p.exists() {
-                    return Some(p);
-                }
-                return Some(std::env::temp_dir());
-            }
-            None
-        })
-}
-
 fn token_marker_path() -> Option<std::path::PathBuf> {
     user_home_dir().map(|h| h.join(".solomd").join("github-token-set"))
 }
@@ -413,19 +398,9 @@ pub struct GitHubRepo {
     pub updated_at: String,
 }
 
-/// Use the saved sync proxy for REST requests as well as Git transfers.
-/// Without an explicit setting, reqwest retains its environment proxy fallback.
 fn sync_http_client() -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder();
-    if let Some(url) = read_proxy_url() {
-        // Do not include the URL in errors: it may contain proxy credentials.
-        let proxy = reqwest::Proxy::all(&url)
-            .map_err(|_| "Invalid sync proxy URL".to_string())?;
-        builder = builder.proxy(proxy);
-    }
-    builder
-        .build()
-        .map_err(|_| "Failed to build sync HTTP client".to_string())
+    static CLIENT: Lazy<ClientCache> = Lazy::new(ClientCache::default);
+    CLIENT.get(reqwest::Client::builder)
 }
 
 async fn api_get<T: for<'de> Deserialize<'de>>(path: &str, token: &str) -> Result<T, String> {
@@ -1077,14 +1052,40 @@ fn owner_from_url(url: &str) -> Option<String> {
     if owner.is_empty() { None } else { Some(owner.to_string()) }
 }
 
+/// With an explicit app proxy, do not send unsupported remote protocols
+/// directly. Local repositories and loopback services do not need a proxy.
+fn git_app_proxy(remote: &str) -> Result<(Option<String>, bool), String> {
+    let saved = network_proxy::read()?;
+    let Some(proxy) = saved else { return Ok((None, false)); };
+    if std::path::Path::new(remote).is_absolute() {
+        return Ok((None, true));
+    }
+    let remote = match reqwest::Url::parse(remote) {
+        Ok(url) => url,
+        Err(_) => return Err("Git remote must use HTTP(S) when an application proxy is set".into()),
+    };
+    if remote.scheme() == "file" || network_proxy::is_loopback(&remote) {
+        return Ok((None, true));
+    }
+    let proxy_scheme = reqwest::Url::parse(&proxy)
+        .map_err(|_| "Invalid SoloMD proxy URL")?;
+    match (remote.scheme(), proxy_scheme.scheme()) {
+        ("http" | "https", "http" | "https") | ("https", "socks5" | "socks5h") => Ok((Some(proxy), false)),
+        _ => Err("This Git remote does not support the configured proxy; use an HTTPS remote".into()),
+    }
+}
+
 fn push_remote(repo: &Repository, remote: &mut git2::Remote<'_>, token: &str, refspec: &str) -> Result<(), String> {
     let url = remote.pushurl().or_else(|| remote.url()).unwrap_or("");
-    if let Some(proxy) = socks_git::selected_proxy(url, read_proxy_url().as_deref()) {
-        return socks_git::transfer(repo.path(), url, token, &proxy, "push", refspec);
+    let (saved, direct) = git_app_proxy(url)?;
+    if !direct {
+        if let Some(proxy) = socks_git::selected_proxy(url, saved.as_deref()) {
+            return socks_git::transfer(repo.path(), url, token, &proxy, "push", refspec);
+        }
     }
     let mut opts = PushOptions::new();
     opts.remote_callbacks(make_callbacks(token.to_string()));
-    opts.proxy_options(make_proxy_options());
+    opts.proxy_options(make_proxy_options(saved, direct));
     remote.push(&[refspec], Some(&mut opts)).map_err(|e| e.to_string())
 }
 
@@ -1092,12 +1093,15 @@ fn push_remote(repo: &Repository, remote: &mut git2::Remote<'_>, token: &str, re
 fn fetch_remote(repo: &Repository, remote: &mut git2::Remote<'_>, token: &str, branch: &str) -> Result<(), String> {
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
     let url = remote.url().unwrap_or("");
-    if let Some(proxy) = socks_git::selected_proxy(url, read_proxy_url().as_deref()) {
-        return socks_git::transfer(repo.path(), url, token, &proxy, "fetch", &refspec);
+    let (saved, direct) = git_app_proxy(url)?;
+    if !direct {
+        if let Some(proxy) = socks_git::selected_proxy(url, saved.as_deref()) {
+            return socks_git::transfer(repo.path(), url, token, &proxy, "fetch", &refspec);
+        }
     }
     let mut opts = FetchOptions::new();
     opts.remote_callbacks(make_callbacks(token.to_string()));
-    opts.proxy_options(make_proxy_options());
+    opts.proxy_options(make_proxy_options(saved, direct));
     opts.download_tags(AutotagOption::All);
     let source = if branch == "*" { refspec.as_str() } else { branch };
     remote.fetch(&[source], Some(&mut opts), None).map_err(|e| e.to_string())
@@ -1145,81 +1149,14 @@ fn now_secs() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// v3.0 — global proxy URL for users in regions where direct GitHub is
-// blocked (China). We can't rely on launchctl-set env vars because Tauri
-// apps started from Finder/Dock don't inherit the user's shell env.
-// Storage: ~/.solomd/proxy (single-line URL like
-// `http://127.0.0.1:7897` or `socks5://127.0.0.1:1080`). Empty file = no
-// proxy = default proxy behavior. Read on each GitHub REST request and transfer.
-// ---------------------------------------------------------------------------
-
-fn proxy_path() -> Option<PathBuf> {
-    user_home_dir().map(|h| h.join(".solomd").join("proxy"))
-}
-
-fn read_proxy_url() -> Option<String> {
-    let p = proxy_path()?;
-    let raw = fs::read_to_string(&p).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+fn make_proxy_options(current: Option<String>, direct: bool) -> git2::ProxyOptions<'static> {
+    let mut options = git2::ProxyOptions::new();
+    if let Some(url) = current {
+        options.url(&url);
+    } else if !direct {
+        options.auto();
     }
-}
-
-#[tauri::command]
-pub fn proxy_get() -> Result<String, String> {
-    Ok(read_proxy_url().unwrap_or_default())
-}
-
-#[tauri::command]
-pub fn proxy_set(url: String) -> Result<(), String> {
-    let p = proxy_path().ok_or("no HOME directory")?;
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        // Empty input restores the default proxy behavior.
-        let _ = fs::remove_file(&p);
-        return Ok(());
-    }
-    fs::write(&p, trimmed).map_err(|e| e.to_string())
-}
-
-/// Build a `ProxyOptions` for libgit2 fetch/push. When the user has set
-/// a proxy URL, return `specified(url)`. Otherwise fall back to `auto()`
-/// which lets libgit2 try standard env vars / system config — usually a
-/// no-op in our GUI context but harmless. Returns a fresh options
-/// struct each call (ProxyOptions has no Clone).
-///
-/// libgit2's `ProxyOptions::url` takes `&'a str`. We hand it a `&'static
-/// str` from a process-local cache so we don't allocate-and-leak a new
-/// `Box<str>` on every push/pull (which would happen thousands of times
-/// per session for users with auto-push on). The cache leaks at most
-/// once per distinct proxy URL and reuses the leaked &'static str on
-/// subsequent calls — bounded by the count of times the user changes
-/// the proxy setting in a single session, which is essentially zero.
-static PROXY_URL_CACHE: Lazy<Mutex<Option<&'static str>>> = Lazy::new(|| Mutex::new(None));
-
-fn make_proxy_options() -> git2::ProxyOptions<'static> {
-    let mut po = git2::ProxyOptions::new();
-    let current = read_proxy_url();
-    let mut guard = PROXY_URL_CACHE.lock().expect("proxy cache poisoned");
-    let cached_matches = matches!(
-        (&current, &*guard),
-        (Some(c), Some(g)) if c.as_str() == *g
-    );
-    if !cached_matches {
-        *guard = current.map(|s| Box::leak(s.into_boxed_str()) as &'static str);
-    }
-    if let Some(s) = *guard {
-        po.url(s);
-    } else {
-        po.auto();
-    }
-    po
+    options
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,7 +1199,7 @@ pub fn gitea_set_url(url: String) -> Result<(), String> {
 pub async fn gitea_validate_url(url: String) -> Result<bool, String> {
     let base = url.trim_end_matches('/').to_string();
     let version_url = format!("{}/api/v1/version", base);
-    let res = reqwest::Client::new()
+    let res = sync_http_client()?
         .get(&version_url)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -1283,7 +1220,7 @@ async fn gitea_api_get<T: for<'de> Deserialize<'de>>(
     token: &str,
 ) -> Result<T, String> {
     let url = format!("{}{}", base_url, path);
-    let res = reqwest::Client::new()
+    let res = sync_http_client()?
         .get(&url)
         .header("Authorization", format!("Bearer {}", token))
         .header("User-Agent", USER_AGENT)
@@ -1305,7 +1242,7 @@ async fn gitea_api_post<B: Serialize, T: for<'de> Deserialize<'de>>(
     body: &B,
 ) -> Result<T, String> {
     let url = format!("{}{}", base_url, path);
-    let res = reqwest::Client::new()
+    let res = sync_http_client()?
         .post(&url)
         .header("Authorization", format!("Bearer {}", token))
         .header("User-Agent", USER_AGENT)
@@ -1418,7 +1355,7 @@ struct GiteeCreateRepoRequest<'a> {
 pub async fn gitee_user() -> Result<GitHubUser, String> {
     let token = gitee_read_token()?.ok_or("no Gitee token set")?;
     let url = format!("{GITEE_API}/user");
-    let res = reqwest::Client::new()
+    let res = sync_http_client()?
         .get(&url)
         .query(&[("access_token", token.as_str())])
         .header("User-Agent", USER_AGENT)
@@ -1437,7 +1374,7 @@ pub async fn gitee_user() -> Result<GitHubUser, String> {
 pub async fn gitee_list_repos() -> Result<Vec<GitHubRepo>, String> {
     let token = gitee_read_token()?.ok_or("no Gitee token set")?;
     let url = format!("{GITEE_API}/user/repos");
-    let res = reqwest::Client::new()
+    let res = sync_http_client()?
         .get(&url)
         .query(&[
             ("access_token", token.as_str()),
@@ -1469,7 +1406,7 @@ pub async fn gitee_create_vault_repo(name: String, private: bool) -> Result<GitH
         auto_init: true,
         description: "Notes vault — synced by SoloMD",
     };
-    let res = reqwest::Client::new()
+    let res = sync_http_client()?
         .post(&url)
         .header("User-Agent", USER_AGENT)
         .json(&req)

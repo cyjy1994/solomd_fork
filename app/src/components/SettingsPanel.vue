@@ -2477,10 +2477,8 @@ function onSelectPdfFont(v: string) {
              same commits AutoGit produces; reads top-down as one story. -->
         <div v-if="gitBackend" v-show="searching || activeSyncBranch === 'git'" data-cat="sync"><GithubSyncSettings /></div>
 
-        <!-- v3.0 — proxy URL (network-level, applies to libgit2 push/pull
-             across GitHub / GitLab / Gitea). Pulled out of GithubSyncSettings
-             so users hitting timeouts find it at the top of the Sync tab. -->
-        <div v-if="gitBackend" v-show="searching || activeSyncBranch === 'git'" data-cat="sync"><ProxySettings /></div>
+        <!-- The application proxy is shared by Git, cloud sync, AI and updates. -->
+        <div data-cat="sync"><ProxySettings /></div>
 
         <!-- #458 / #524 / #525 — Cloud API, Local Cloud Folder, WebDAV, and Version Snapshots. -->
         <div v-show="searching || activeSyncBranch !== 'git'" data-cat="sync">

@@ -92,18 +92,15 @@ function isChinaByLocaleOrTimezone(): boolean {
  * system timezone (`Asia/Shanghai`) and locale (`zh-CN`).
  */
 export async function detectVisitorIsChina(): Promise<boolean> {
-  if (cachedIsChina !== null) return cachedIsChina;
-  for (const traceUrl of [
-    'https://solomd.app/cdn-cgi/trace',
-    'https://www.cloudflare.com/cdn-cgi/trace',
+  const native = isNativeApp();
+  if (!native && cachedIsChina !== null) return cachedIsChina;
+  for (const [source, traceUrl] of [
+    ['trace', 'https://solomd.app/cdn-cgi/trace'],
+    ['trace-fallback', 'https://www.cloudflare.com/cdn-cgi/trace'],
   ]) {
     try {
-      const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 2500);
-      const res = await fetch(traceUrl, { cache: 'no-store', signal: ctl.signal });
-      clearTimeout(timer);
-      if (res.ok) {
-        const text = await res.text();
+      const text = await getMetadata(source, traceUrl, 2500);
+      if (text !== null) {
         const locLine = text
           .split('\n')
           .map((l) => l.trim())
@@ -121,11 +118,26 @@ export async function detectVisitorIsChina(): Promise<boolean> {
   return cachedIsChina;
 }
 
+function isNativeApp(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+async function getMetadata(source: string, url: string, timeout = 10_000): Promise<string | null> {
+  // Browser/dev mode keeps its existing fetch transport. A failed native
+  // proxied request must not retry with WebView fetch.
+  if (isNativeApp()) {
+    const body = await invoke<string | null>('fetch_update_metadata', { source });
+    if (body !== null) return body;
+  }
+  const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(timeout) });
+  return response.ok ? response.text() : null;
+}
+
 async function fetchFromStatsProxy(): Promise<{ tag: string; url: string } | null> {
   try {
-    const res = await fetch(STATS_URL, { cache: 'no-store' });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { latest_tag?: string | null; latest_url?: string | null };
+    const body = await getMetadata('stats', STATS_URL);
+    if (body === null) return null;
+    const data = JSON.parse(body) as { latest_tag?: string | null; latest_url?: string | null };
     if (!data.latest_tag) return null;
     return {
       tag: data.latest_tag.replace(/^v/, ''),
@@ -138,9 +150,9 @@ async function fetchFromStatsProxy(): Promise<{ tag: string; url: string } | nul
 
 async function fetchFromGitHubDirect(): Promise<{ tag: string; url: string } | null> {
   try {
-    const res = await fetch(GITHUB_FALLBACK_URL, { cache: 'no-store' });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { tag_name?: string; html_url?: string };
+    const body = await getMetadata('github', GITHUB_FALLBACK_URL);
+    if (body === null) return null;
+    const data = JSON.parse(body) as { tag_name?: string; html_url?: string };
     const tag = (data.tag_name || '').replace(/^v/, '');
     if (!tag) return null;
     return { tag, url: data.html_url || RELEASES_PAGE };
@@ -151,9 +163,9 @@ async function fetchFromGitHubDirect(): Promise<{ tag: string; url: string } | n
 
 async function fetchFromGiteeDirect(): Promise<{ tag: string; url: string } | null> {
   try {
-    const res = await fetch(GITEE_FALLBACK_URL, { cache: 'no-store' });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { tag_name?: string };
+    const body = await getMetadata('gitee', GITEE_FALLBACK_URL);
+    if (body === null) return null;
+    const data = JSON.parse(body) as { tag_name?: string };
     const tag = (data.tag_name || '').replace(/^v/, '');
     if (!tag) return null;
     return { tag, url: `${GITEE_RELEASES_PAGE}/tag/v${tag}` };
@@ -253,7 +265,9 @@ export async function downloadAndInstallUpdate(
     });
     return typeof res === 'string' && res.startsWith('portable:') ? 'portable' : true;
   } catch {
-    await openReleaseUrl('', version);
+    // Do not move a failed proxied download into an unproxied browser.
+    const configured = await invoke<boolean>('proxy_configured').catch(() => true);
+    if (!configured) await openReleaseUrl('', version);
     return false;
   } finally {
     if (unlisten) {

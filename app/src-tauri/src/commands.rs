@@ -527,11 +527,11 @@ pub async fn fetch_image_bytes(url: String) -> Result<Vec<u8>, String> {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err("only http(s) URLs can be fetched".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("SoloMD/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("client: {e}"))?;
+    let client = super::network_proxy::build(
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(concat!("SoloMD/", env!("CARGO_PKG_VERSION"))),
+    )?;
     let resp = client
         .get(&url)
         .send()
@@ -4359,6 +4359,36 @@ fn installer_asset_name(clean_ver: &str, portable_win: bool) -> Option<String> {
     None
 }
 
+/// Fixed endpoints only: do not expose a general native HTTP client to the WebView.
+#[tauri::command]
+pub async fn fetch_update_metadata(source: String) -> Result<Option<String>, String> {
+    use std::time::Duration;
+    let Some(saved) = super::network_proxy::read()? else { return Ok(None) };
+    let (url, timeout) = match source.as_str() {
+        "stats" => ("https://solomd.app/api/stats", Duration::from_secs(10)),
+        "github" => ("https://api.github.com/repos/zhitongblog/solomd/releases/latest", Duration::from_secs(10)),
+        "gitee" => ("https://gitee.com/api/v5/repos/zhitong45/solomd/releases/latest", Duration::from_secs(10)),
+        "trace" => ("https://solomd.app/cdn-cgi/trace", Duration::from_millis(2500)),
+        "trace-fallback" => ("https://www.cloudflare.com/cdn-cgi/trace", Duration::from_millis(2500)),
+        _ => return Err("Unknown update metadata source".into()),
+    };
+    let client = super::network_proxy::build_with(
+        reqwest::Client::builder().user_agent(concat!("SoloMD/", env!("CARGO_PKG_VERSION"))),
+        Some(&saved),
+    )?;
+    let mut response = client.get(url).timeout(timeout).send().await
+        .map_err(|_| "Could not reach the update metadata server")?
+        .error_for_status().map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Could not read update metadata")? {
+        if body.len() + chunk.len() > 2 * 1024 * 1024 {
+            return Err("Update metadata is too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map(Some).map_err(|_| "Invalid update metadata encoding".into())
+}
+
 async fn probe_is_china_network(client: &reqwest::Client) -> bool {
     for trace_url in [
         "https://solomd.app/cdn-cgi/trace",
@@ -4657,11 +4687,11 @@ pub async fn download_and_install_update(
     let asset_name = installer_asset_name(&clean_ver, is_portable_win)
         .ok_or_else(|| "direct update installer not supported on this platform".to_string())?;
 
-    let client = reqwest::Client::builder()
-        .user_agent(format!("SoloMD-Updater/{clean_ver}"))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("http client build failed: {e}"))?;
+    let client = super::network_proxy::build(
+        reqwest::Client::builder()
+            .user_agent(format!("SoloMD-Updater/{clean_ver}"))
+            .connect_timeout(std::time::Duration::from_secs(10)),
+    )?;
 
     let is_cn = if prefer_cn {
         true

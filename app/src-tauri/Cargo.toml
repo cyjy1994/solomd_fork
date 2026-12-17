@@ -69,6 +69,7 @@ encoding_rs = "0.8.35"
 tauri-plugin-dialog = { version = "2.7.0", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-clipboard-manager = "2.3.2"
 walkdir = "2.5.0"
+tempfile = "3"
 # tokio: rt-multi-thread is needed by reqwest streaming + tauri::async_runtime.
 # net/io-util/sync/time/macros are debug-only deps for the dev-bridge
 # WebDriver localhost server (gated by `#[cfg(debug_assertions)]`). Cargo
@@ -239,6 +240,3 @@ webkit2gtk = "2.0"
 # #541 — Enable Wayland data-control protocol on Linux so arboard can access
 # Wayland clipboard selections directly where supported by the compositor.
 arboard = { version = "3", features = ["wayland-data-control"] }
-
-[dev-dependencies]
-tempfile = "3"

@@ -1898,14 +1898,14 @@ export const en = {
     keychainHintTitle: 'macOS will ask for your password — click "Always Allow"',
     keychainHintBody:
       'The first time SoloMD pushes to GitHub, macOS pops a Keychain dialog so it can read your saved token. If End-to-end encryption is on, you\'ll see a second prompt for the encryption key. Click "Always Allow" (not just "Allow") on each — this whitelists SoloMD permanently and you\'ll never see the prompt again on this Mac. If you click "Allow" once, you\'ll be re-prompted every push.',
-    proxyTitle: 'HTTPS proxy (for GFW / corporate networks)',
+    proxyTitle: 'Application network proxy',
     proxyPlaceholder: 'http://127.0.0.1:7897 or socks5://127.0.0.1:1080',
     proxyHint:
-      'Routes GitHub verification, repository listing, repository creation and Git transfers through this proxy. Supports HTTP and SOCKS5; socks5h:// resolves names through the proxy. Leave empty to restore default proxy behavior, including environment settings.',
+      'Updates, AI, Git and cloud sync use this proxy when set. Loopback stays direct; clear it to restore default routing. Restart SoloMD to switch WebView resource routing on Windows and Linux. External browsers and tools are unaffected.',
     proxySaveBtn: 'Save proxy',
     proxySaving: 'Saving…',
-    proxySavedToast: 'Proxy saved.',
-    proxyClearedToast: 'Proxy cleared — default proxy behavior restored.',
+    proxySavedToast: 'Proxy saved. Fully quit and restart to switch WebView resource routing.',
+    proxyClearedToast: 'Proxy cleared. Fully quit and restart to restore default WebView routing.',
 
     pillBusy: 'Syncing…',
     pillBehind: '{n} to pull — click to pull now',

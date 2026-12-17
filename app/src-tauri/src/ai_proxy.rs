@@ -971,11 +971,11 @@ pub async fn ai_discover_opr_providers() -> Vec<DiscoveredOprProvider> {
         .await
         .unwrap_or_default();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(650))
-        .connect_timeout(Duration::from_millis(450))
-        .build()
-        .ok();
+    let client = super::network_proxy::build(
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(650))
+            .connect_timeout(Duration::from_millis(450)),
+    ).ok();
 
     if let Some(client) = client {
         // 1. Query local OPR HTTP aggregator if running
@@ -1472,13 +1472,13 @@ fn windows_system_proxy() -> Option<(String, Option<String>)> {
 /// `rustls-tls-native-roots` is enabled (#866), while still picking up any
 /// runtime proxy change immediately.
 static AI_HTTP_CLIENT_CACHE: Lazy<
-    Mutex<HashMap<(u64, Option<String>, Option<String>), reqwest::Client>>,
+    Mutex<HashMap<(u64, bool, Option<String>, Option<String>), reqwest::Client>>,
 > = Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// HTTP client that honours the environment proxies and, on Windows, the
-/// system proxy as well. Environment variables win; localhost always stays
-/// direct, and the system bypass list is merged into the no-proxy set.
+/// The saved application proxy wins. Without it, retain the environment
+/// and Windows system-proxy behavior (including its bypass list).
 fn ai_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    let saved = super::network_proxy::read()?;
     let mut env_proxy: Option<String> = None;
     for var in [
         "HTTPS_PROXY",
@@ -1501,9 +1501,9 @@ fn ai_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     #[cfg(not(windows))]
     let sys: Option<(String, Option<String>)> = None;
 
-    let chosen = env_proxy.or_else(|| sys.as_ref().map(|(u, _)| u.clone()));
-    let bypass = sys.as_ref().and_then(|(_, b)| b.clone());
-    let cache_key = (timeout.as_secs(), chosen.clone(), bypass.clone());
+    let chosen = saved.clone().or(env_proxy).or_else(|| sys.as_ref().map(|(u, _)| u.clone()));
+    let bypass = if saved.is_some() { None } else { sys.as_ref().and_then(|(_, b)| b.clone()) };
+    let cache_key = (timeout.as_secs(), saved.is_some(), chosen.clone(), bypass.clone());
     if let Ok(guard) = AI_HTTP_CLIENT_CACHE.lock() {
         if let Some(cached) = guard.get(&cache_key) {
             return Ok(cached.clone());
@@ -1517,8 +1517,10 @@ fn ai_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         // below (otherwise env + explicit proxy stack into two hops).
         .no_proxy();
 
-    if let Some(p) = chosen {
-        let mut proxy = reqwest::Proxy::all(&p).map_err(|e| format!("bad proxy {p}: {e}"))?;
+    if let Some(saved) = saved {
+        builder = super::network_proxy::apply(builder, &saved)?;
+    } else if let Some(p) = chosen {
+        let mut proxy = reqwest::Proxy::all(&p).map_err(|_| "Invalid AI system or environment proxy URL")?;
         let mut no = String::from("localhost,127.0.0.1,[::1],0.0.0.0");
         if let Some(bypass_str) = bypass.as_ref() {
             for item in bypass_str.split(';') {
@@ -1539,6 +1541,7 @@ fn ai_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .build()
         .map_err(|e| format!("http client init failed: {e}"))?;
     if let Ok(mut guard) = AI_HTTP_CLIENT_CACHE.lock() {
+        if guard.len() >= 16 { guard.clear(); }
         guard.insert(cache_key, client.clone());
     }
     Ok(client)

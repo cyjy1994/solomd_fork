@@ -1,10 +1,12 @@
-//! Windows libgit2 uses WinHTTP. Use Git's libcurl transport for SOCKS.
+//! Use Git's libcurl transport for explicit SOCKS proxies.
 use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(super) fn selected_proxy(remote: &str, saved: Option<&str>) -> Option<String> {
-    if !cfg!(windows) || !remote.starts_with("https://") {
+    if (!cfg!(windows) && saved.is_none())
+        || reqwest::Url::parse(remote).ok()?.scheme() != "https"
+    {
         return None;
     }
     // Explicit app settings take precedence over inherited environment settings.
@@ -88,7 +90,11 @@ pub(super) fn transfer(repo: &Path, remote: &str, token: &str, proxy: &str, oper
     let (mut cmd, auth) = command(&git_binary(), repo, remote, token, proxy, operation, refspec)?;
     let output = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            "SOCKS5 push/pull requires Git for Windows. Install with: winget install --id Git.Git --exact; then restart SoloMD.".to_string()
+            if cfg!(windows) {
+                "SOCKS5 push/pull requires Git for Windows. Install with: winget install --id Git.Git --exact; then restart SoloMD.".to_string()
+            } else {
+                "SOCKS5 push/pull requires Git available on PATH.".to_string()
+            }
         } else {
             format!("Cannot start Git for SOCKS5 transfer: {e}")
         }

@@ -5,6 +5,7 @@ import { windowChromeOptions } from '../lib/window-chrome-options';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog, confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { windowNetworkOptions } from '../lib/new-window';
 import { documentDir, desktopDir, homeDir, join } from '@tauri-apps/api/path';
 import { isIOS, isAndroid, isMacOS } from '../lib/platform';
 import { isNarrowViewport } from './useViewport';
@@ -240,7 +241,7 @@ export function useFiles() {
   // (a) tauri-plugin-window-state can restore its geometry by label and
   // (b) the main window re-spawns it on the next launch. Returns the label,
   // or null when window creation failed (caller falls back to in-tab open).
-  function spawnAuxWindow(path: string): string | null {
+  async function spawnAuxWindow(path: string): Promise<string | null> {
     try {
       const label = windowsStore.nextAuxLabel();
       const url = `/?path=${encodeURIComponent(path)}`;
@@ -248,6 +249,7 @@ export function useFiles() {
       // only covers the main window) — aux windows must match or they'd get
       // native chrome PLUS the in-app caption buttons Toolbar.vue renders.
       new WebviewWindow(label, {
+        ...(await windowNetworkOptions()),
         url,
         title: 'SoloMD',
         width: 1000,
@@ -517,7 +519,7 @@ export function useFiles() {
       !opts.bypassNewWindow &&
       tabs.tabs.length > 0
     ) {
-      if (spawnAuxWindow(path)) return;
+      if (await spawnAuxWindow(path)) return;
       // Window creation failed — fall through to in-tab open.
     }
 

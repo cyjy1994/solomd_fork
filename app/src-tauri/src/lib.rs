@@ -4,6 +4,7 @@ pub mod store_review;
 pub mod iap;
 pub mod ios_folder;
 pub mod commands;
+mod network_proxy;
 pub mod mdzip;
 pub mod set_default;
 pub mod convert;
@@ -120,6 +121,8 @@ pub fn run() {
     // Before any webview exists: moves WebView2 data next to the exe when a
     // portable `data` folder is present (#295). No-op everywhere else.
     portable::init();
+    #[cfg(target_os = "windows")]
+    network_proxy::init_webview_proxy();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -243,6 +246,7 @@ pub fn run() {
             commands::print_webview_to_pdf,
             commands::copy_file,
             commands::download_and_install_update,
+            commands::fetch_update_metadata,
             commands::cancel_update_download,
             set_default::set_as_default_markdown_editor,
             convert::convert_file_to_markdown,
@@ -403,10 +407,10 @@ pub fn run() {
             github_sync::github_pull,
             #[cfg(not(target_os = "android"))]
             github_sync::github_resolve_conflict,
-            #[cfg(not(target_os = "android"))]
-            github_sync::proxy_get,
-            #[cfg(not(target_os = "android"))]
-            github_sync::proxy_set,
+            network_proxy::proxy_get,
+            network_proxy::proxy_set,
+            network_proxy::proxy_configured,
+            network_proxy::proxy_window_url,
             // Gitea sync commands (v5.0)
             #[cfg(not(target_os = "android"))]
             github_sync::gitea_set_token,
@@ -535,7 +539,13 @@ pub fn run() {
             html_preview::html_preview_register,
             html_preview::html_preview_release,
         ])
-        .build(tauri::generate_context!())
+        .build({
+            #[allow(unused_mut)]
+            let mut context = tauri::generate_context!();
+            #[cfg(target_os = "linux")]
+            network_proxy::configure_webview(&mut context);
+            context
+        })
         .expect("error while building tauri application");
     // iOS: TaoSceneDelegate exists now (build created the event loop) and the
     // first scene connects inside App::run — so this is the only window to

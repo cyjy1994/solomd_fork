@@ -1,5 +1,7 @@
 #[path = "commands.rs"]
 mod commands;
+#[path = "network_proxy.rs"]
+mod network_proxy;
 
 #[path = "mdzip.rs"]
 mod mdzip;
@@ -725,6 +727,8 @@ pub fn run_with(initial_file: Option<String>) {
     // #295 — before any webview exists: with a `data` folder next to
     // SoloMD.exe, WebView2 and our config files live there. No-op elsewhere.
     portable::init();
+    #[cfg(target_os = "windows")]
+    network_proxy::init_webview_proxy();
 
     let builder = tauri::Builder::default();
 
@@ -878,6 +882,7 @@ pub fn run_with(initial_file: Option<String>) {
             commands::print_webview_to_pdf,
             commands::copy_file,
             commands::download_and_install_update,
+            commands::fetch_update_metadata,
             commands::cancel_update_download,
             image_upload::upload_image,
             commands::list_dir,
@@ -993,8 +998,10 @@ pub fn run_with(initial_file: Option<String>) {
             github_sync::github_push,
             github_sync::github_pull,
             github_sync::github_resolve_conflict,
-            github_sync::proxy_get,
-            github_sync::proxy_set,
+            network_proxy::proxy_get,
+            network_proxy::proxy_set,
+            network_proxy::proxy_configured,
+            network_proxy::proxy_window_url,
             // Gitea sync commands (v5.0)
             github_sync::gitea_set_token,
             github_sync::gitea_clear_token,
@@ -1201,7 +1208,13 @@ pub fn run_with(initial_file: Option<String>) {
             recipe_runner::spawn_cron_loop(app.handle().clone());
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build({
+            #[allow(unused_mut)]
+            let mut context = tauri::generate_context!();
+            #[cfg(target_os = "linux")]
+            network_proxy::configure_webview(&mut context);
+            context
+        })
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {

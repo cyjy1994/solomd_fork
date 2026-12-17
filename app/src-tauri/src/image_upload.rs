@@ -22,6 +22,12 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+fn http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: once_cell::sync::Lazy<super::network_proxy::ClientCache> =
+        once_cell::sync::Lazy::new(super::network_proxy::ClientCache::default);
+    CLIENT.get(reqwest::Client::builder)
+}
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// User-Agent sent on outbound requests. sm.ms and GitHub both reject requests
@@ -329,7 +335,7 @@ fn basename(path: &str) -> String {
 /// `{"list": ["<path>"]}` and reads back `result[0]` from the JSON response.
 async fn upload_picgo(endpoint: &str, path: &str) -> Result<String, String> {
     let body = serde_json::json!({ "list": [path] });
-    let res = reqwest::Client::new()
+    let res = http_client()?
         .post(endpoint)
         .header("Content-Type", "application/json")
         .json(&body)
@@ -510,7 +516,7 @@ async fn upload_smms(token: &str, path: &str) -> Result<String, String> {
         .map_err(|e| format!("mime error: {e}"))?;
     let form = reqwest::multipart::Form::new().part("smfile", part);
 
-    let mut req = reqwest::Client::new()
+    let mut req = http_client()?
         .post("https://sm.ms/api/v2/upload")
         .header("User-Agent", USER_AGENT)
         .multipart(form);
@@ -683,7 +689,7 @@ async fn upload_s3(p: S3Params<'_>) -> Result<String, String> {
         p.access_key_id
     );
 
-    let res = reqwest::Client::new()
+    let res = http_client()?
         .put(&url)
         .header("Host", &host)
         .header("x-amz-content-sha256", &payload_hash)
@@ -771,7 +777,7 @@ async fn upload_github(
     let bytes = std::fs::read(path).map_err(|e| format!("read file failed: {e}"))?;
     let content_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let filename = basename(path);
-    let client = reqwest::Client::new();
+    let client = http_client()?;
 
     const MAX_COLLISION_RETRIES: usize = 20;
     for attempt in 0..=MAX_COLLISION_RETRIES {

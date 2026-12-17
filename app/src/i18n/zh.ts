@@ -1879,14 +1879,14 @@ export const zh: I18n = {
     keychainHintTitle: 'macOS 会问钥匙串密码 —— 一定点「始终允许」',
     keychainHintBody:
       '第一次推送到 GitHub 时，macOS 弹钥匙串对话框是为了让 SoloMD 读取保存的 token。如果开了端到端加密，会再弹一次问加密钥匙。两次都请点「始终允许」（不要只点「允许」）—— 这样 SoloMD 就被永久授权，以后这台 Mac 上再也不会问。点「允许」是一次性的，下次推送还会问。',
-    proxyTitle: 'HTTPS 代理（防火墙 / 公司网络穿透）',
+    proxyTitle: '应用网络代理',
     proxyPlaceholder: 'http://127.0.0.1:7897 或 socks5://127.0.0.1:1080',
     proxyHint:
-      'GitHub 验证、仓库列表、创建仓库及 Git 推送/拉取使用此代理。支持 HTTP 和 SOCKS5；socks5h:// 由代理解析域名。留空恢复默认代理行为（可能使用环境变量）。',
+      '检查更新、AI、Git 和云同步等应用请求优先使用此代理。本机回环服务直连；留空恢复默认设置。Windows 和 Linux 的内嵌网页资源需完全退出并重启后切换；系统浏览器和外部程序不受影响。',
     proxySaveBtn: '保存代理',
     proxySaving: '保存中…',
-    proxySavedToast: '代理已保存。',
-    proxyClearedToast: '已清除代理 — 恢复默认代理行为。',
+    proxySavedToast: '代理已保存。完全退出并重启可切换内嵌网页资源的代理。',
+    proxyClearedToast: '已清除代理。完全退出并重启可恢复内嵌网页资源的默认连接。',
 
     pillBusy: '同步中…',
     pillBehind: '有 {n} 个待拉取，点击立即拉取',

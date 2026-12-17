@@ -177,43 +177,19 @@ fn is_local(base: &str) -> bool {
 // root-cert scan on every probe when `rustls-tls-native-roots` is enabled.
 // Plain local `http://` probes skip loading root certs entirely; `https://`
 // and remote probes keep system root cert trust (#866) and reuse the client.
-static LOCAL_HTTP_DETECT_CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(1))
-        .connect_timeout(Duration::from_secs(1))
-        .tls_built_in_root_certs(false)
-        .build()
-        .ok()
-});
-
-static LOCAL_HTTPS_DETECT_CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(1))
-        .connect_timeout(Duration::from_secs(1))
-        .build()
-        .ok()
-});
-
-static REMOTE_DETECT_CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .ok()
-});
-
-fn detect_client(base: &str) -> Option<&'static reqwest::Client> {
-    // A LAN box may be a Wi-Fi hop or a VPN away; 1s is enough for
-    // localhost but wrongly reports a healthy remote server as missing.
-    if is_local(base) {
-        if base.starts_with("http://") {
-            LOCAL_HTTP_DETECT_CLIENT.as_ref()
-        } else {
-            LOCAL_HTTPS_DETECT_CLIENT.as_ref()
-        }
-    } else {
-        REMOTE_DETECT_CLIENT.as_ref()
-    }
+fn detect_client(base: &str) -> Option<reqwest::Client> {
+    use super::network_proxy::ClientCache;
+    static LOCAL_HTTP: Lazy<ClientCache> = Lazy::new(ClientCache::default);
+    static LOCAL_HTTPS: Lazy<ClientCache> = Lazy::new(ClientCache::default);
+    static REMOTE: Lazy<ClientCache> = Lazy::new(ClientCache::default);
+    let local = is_local(base);
+    let plain = local && base.starts_with("http://");
+    let cache = if plain { &LOCAL_HTTP } else if local { &LOCAL_HTTPS } else { &REMOTE };
+    let timeout = Duration::from_secs(if local { 1 } else { 5 });
+    cache.get(|| {
+        let builder = reqwest::Client::builder().timeout(timeout).connect_timeout(timeout);
+        if plain { builder.tls_built_in_root_certs(false) } else { builder }
+    }).ok()
 }
 
 /// Probe the local Ollama server. Always returns a `Detection`, never an
@@ -296,12 +272,10 @@ where
 {
     let base = base_url(override_base);
     let url = format!("{base}/api/pull");
-    let client = reqwest::Client::builder()
-        // No timeout — pulls can take many minutes on a 10+ GB model.
-        // Cancellation is the user's escape hatch.
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("ollama http client init failed: {e}"))?;
+    // No request timeout: model pulls may take many minutes.
+    let client = super::network_proxy::build(
+        reqwest::Client::builder().connect_timeout(Duration::from_secs(20)),
+    )?;
 
     let body = serde_json::json!({ "name": model, "stream": true });
     let resp = client
