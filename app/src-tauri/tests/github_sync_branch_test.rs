@@ -137,6 +137,12 @@ fn device_behind(bare_url: &str, local_branch: &str, x: git2::Oid) -> PathBuf {
     dev
 }
 
+fn read_checkout_text(path: &Path) -> String {
+    // Git may check out CRLF on Windows. Compare the content while still
+    // requiring the expected line breaks, including the trailing newline.
+    fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
 #[test]
 fn pull_normalizes_local_master_when_remote_has_main() {
     // Remote: main @ Y. Device: master @ X (libgit2 default branch name).
@@ -149,7 +155,7 @@ fn pull_normalizes_local_master_when_remote_has_main() {
     let r = github_pull_inner(dev.to_string_lossy().into_owned(), "ignored".into())
         .expect("pull from a master-stuck device must succeed against a main remote");
     assert_eq!(r.kind, "fast_forward");
-    assert_eq!(fs::read_to_string(dev.join("note.md")).unwrap(), "version Y\n");
+    assert_eq!(read_checkout_text(&dev.join("note.md")), "version Y\n");
 
     // The local branch converged on `main`, same as push would have done.
     let repo = Repository::open(&dev).unwrap();
@@ -168,7 +174,7 @@ fn pull_falls_back_to_remote_master_for_legacy_repos() {
     let r = github_pull_inner(dev.to_string_lossy().into_owned(), "ignored".into())
         .expect("pull must fall back to origin/master when the remote has no main");
     assert_eq!(r.kind, "fast_forward");
-    assert_eq!(fs::read_to_string(dev.join("note.md")).unwrap(), "version Y\n");
+    assert_eq!(read_checkout_text(&dev.join("note.md")), "version Y\n");
 
     let repo = Repository::open(&dev).unwrap();
     assert_eq!(repo.head().unwrap().shorthand(), Some("main"));
@@ -211,10 +217,7 @@ fn issue_872_unborn_windows_workspace_with_untracked_gitignore_and_client_id_boo
     let res = github_pull_inner(win.to_string_lossy().into_owned(), "ignored".into())
         .expect("#872: unborn Windows workspace must bootstrap cleanly from remote main");
     assert_eq!(res.kind, "fast_forward");
-    assert_eq!(
-        fs::read_to_string(win.join("iphone-note.md")).unwrap(),
-        "# From iPhone\n"
-    );
+    assert_eq!(read_checkout_text(&win.join("iphone-note.md")), "# From iPhone\n");
     assert_eq!(
         fs::read_to_string(win.join(".solomd-sync/client_id")).unwrap(),
         "windows-device-id",
@@ -244,5 +247,5 @@ fn unborn_workspace_discovers_remote_with_only_a_custom_branch() {
         .expect("first pull must discover the custom remote branch without main or master");
     assert_eq!(result.kind, "fast_forward");
     assert_eq!(repo.head().unwrap().shorthand(), Some("notes/team"));
-    assert_eq!(fs::read_to_string(dev.join("note.md")).unwrap(), "version Y\n");
+    assert_eq!(read_checkout_text(&dev.join("note.md")), "version Y\n");
 }
