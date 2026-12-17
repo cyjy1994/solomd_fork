@@ -24,6 +24,16 @@ export const TREE_SORT_MODES: TreeSortMode[] = [
   'manual',
 ];
 
+/** #819 — Modes offered in the one-shot per-folder "Sort" context submenu. */
+export type OneShotSortMode = Exclude<TreeSortMode, 'manual'>;
+export const ONE_SHOT_SORT_MODES: OneShotSortMode[] = [
+  'name-asc',
+  'name-desc',
+  'created-asc',
+  'created-desc',
+  'modified-desc',
+];
+
 export interface SortableEntry {
   name: string;
   is_dir: boolean;
@@ -64,6 +74,10 @@ function byTime(key: 'created' | 'modified', dir: 1 | -1) {
  * file appears at the end, which is what the reporter expected to happen.
  */
 function byManual(order: string[]) {
+  // #865 — When a folder has no explicit manual-order list in `order.json`
+  // (e.g. a newly synced subfolder whose files arrived in async HTTP completion
+  // order), sort deterministically by natural name rather than download birthtime.
+  if (order.length === 0) return byName;
   const rank = new Map(order.map((n, i) => [n, i]));
   const created = byTime('created', 1);
   return (a: SortableEntry, b: SortableEntry) => {
@@ -119,6 +133,16 @@ export function reorderedNames(
   names.splice(pos === 'before' ? at : at + 1, 0, name);
   const before = current.map((e) => e.name);
   return names.join('\u0000') === before.join('\u0000') ? null : names;
+}
+
+/** #819 — Compute a one-shot 1-level sorted name list for a folder's direct
+ *  children without altering the workspace's global sort mode or descending
+ *  into subfolders. Folders remain grouped before files. */
+export function oneShotSortedNames(
+  entries: SortableEntry[],
+  mode: OneShotSortMode,
+): string[] {
+  return sortEntries(entries, mode).map((e) => e.name);
 }
 
 /** Manual-order bookkeeping when a child is renamed or leaves the folder. */

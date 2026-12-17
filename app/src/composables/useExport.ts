@@ -1,5 +1,6 @@
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { renderPlantumlForExport } from '../lib/plantuml';
+import { renderTldrawBlocksInContainer } from '../lib/diagram-export';
 import { EditorView } from '@codemirror/view';
 import { invoke } from '@tauri-apps/api/core';
 import { writeText, writeHtml, writeImage } from '@tauri-apps/plugin-clipboard-manager';
@@ -36,10 +37,19 @@ import {
   printableBox,
   withPrintPagination,
 } from '../lib/print-pages';
-import { inlineLocalImages, rewriteLinkUrls, rewriteImageUrls } from '../lib/image-resolve';
+import {
+  inlineLocalImages,
+  resolveImageFallbackPaths,
+  resolveImagePath,
+  rewriteLinkUrls,
+  rewriteImageUrls,
+} from '../lib/image-resolve';
+import { buildGithubMarkdownCss } from '../lib/github-markdown-style';
 import { useTabsStore } from '../stores/tabs';
-import { useSettingsStore } from '../stores/settings';
+import { useSettingsStore, themeFamily } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
+import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
+import { expandNoteEmbedsInMarkdown, type EmbedIndexEntry } from '../lib/note-embed';
 import { track } from '../lib/telemetry';
 import {
   resolvePdfOptions,
@@ -50,6 +60,7 @@ import {
 } from '../lib/pdf-options';
 
 import { stripMarkdownFormatting } from '../lib/clean-ai';
+import { getPlainSelection } from '../lib/plain-selection';
 
 /** Strip Markdown syntax (and unescape `\#`, `\*`, etc.) to produce plain prose. */
 function stripMarkdown(src: string): string {
@@ -85,7 +96,10 @@ function stripMarkdown(src: string): string {
  */
 function cmSelectionText(): string | null {
   const editors = Array.from(document.querySelectorAll<HTMLElement>('.cm-editor'));
-  if (!editors.length) return null;
+  if (!editors.length) {
+    const plain = getPlainSelection()?.selection ?? '';
+    return plain.trim() ? plain : null;
+  }
   // Prefer the focused editor; fall back to any editor that holds a non-empty
   // selection (covers blur-on-toolbar-click and split panes / tiles).
   const focused = document.querySelector<HTMLElement>('.cm-editor.cm-focused');
@@ -103,7 +117,8 @@ function cmSelectionText(): string | null {
       return text.trim() ? text : null;
     }
   }
-  return null;
+  const plain = getPlainSelection()?.selection ?? '';
+  return plain.trim() ? plain : null;
 }
 
 /** Nearest ancestor element carrying a source-line annotation, walking up. */
@@ -173,6 +188,8 @@ function getEditorSelectionMd(content?: string): string | null {
   if (typeof document === 'undefined') return null;
   const cmText = cmSelectionText();
   if (cmText) return cmText;
+  const plainSel = getPlainSelection()?.selection?.trim();
+  if (plainSel) return plainSel;
   if (content != null) {
     const previewText = previewSelectionToSource(content);
     if (previewText) return previewText;
@@ -182,7 +199,7 @@ function getEditorSelectionMd(content?: string): string | null {
   const range = sel.getRangeAt(0);
   let node: Node | null = range.commonAncestorContainer;
   while (node && node.nodeType === Node.TEXT_NODE) node = node.parentNode;
-  const inEditor = (node as Element | null)?.closest?.('.cm-editor');
+  const inEditor = (node as Element | null)?.closest?.('.cm-editor, .plain-host');
   if (!inEditor) return null;
   const text = sel.toString();
   return text.trim() ? text : null;
@@ -237,6 +254,21 @@ export function useExport() {
   /** The PlantUML server when the user turned PlantUML on (#163), else null. */
   function plantumlServer(): string | null {
     return settings.plantumlEnabled && settings.plantumlServer ? settings.plantumlServer : null;
+  }
+
+  /** #837 — Expand Obsidian note/block embeds (`![[Note]]`, `![[Note#^id]]`) before rendering exports. */
+  async function expandEmbeds(raw: string, filePath?: string): Promise<string> {
+    if (!raw || !raw.includes('![[')) return raw;
+    let entries: readonly EmbedIndexEntry[] = [];
+    try {
+      entries = useWorkspaceIndexStore().entries as readonly EmbedIndexEntry[];
+    } catch {
+      entries = [];
+    }
+    return expandNoteEmbedsInMarkdown(raw, {
+      currentFilePath: filePath,
+      entries,
+    });
   }
 
   /** #553 — load the configured .docx reference template. A stale / moved
@@ -333,8 +365,9 @@ export function useExport() {
     if (!path) return;
     const tid = toasts.info(t('toast.exportingFormat', { format: 'HTML' }), 0);
     try {
+      const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
       const html = await buildStandaloneHtml({
-        content: ctx.content,
+        content: expandedContent,
         title: ctx.baseName,
         filePath: ctx.filePath,
         plantumlServer: plantumlServer(),
@@ -346,6 +379,7 @@ export function useExport() {
         contentWidth: settings.exportHtmlContentWidth,
         withTocPage: settings.exportIncludeTocPage,
         mediaAlign: settings.exportMediaAlign,
+        renderStyle: settings.renderStyle,
         lang: settings.language,
       });
       toasts.dismiss(tid);
@@ -354,6 +388,70 @@ export function useExport() {
     } catch (e) {
       toasts.dismiss(tid);
       toasts.error(t('toast.exportFailedError', { error: String(e) }));
+    }
+  }
+
+  /**
+   * #735 — Stream a Blob to disk in 4 MiB raw-binary IPC chunks so large
+   * exports (e.g. 289MB+ DOCX with many images) never materialize a giant
+   * `Array.from(buffer)` JSON array in WebView2 memory.
+   */
+  const BINARY_WRITE_CHUNK_BYTES = 4 * 1024 * 1024;
+
+  async function writeBlobToFile(path: string, blob: Blob): Promise<void> {
+    if (path.startsWith('content://')) {
+      const buffer = new Uint8Array(await blob.arrayBuffer());
+      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      return;
+    }
+    const total = blob.size;
+    if (total === 0) {
+      await invoke('write_binary_file_chunk_raw', new Uint8Array(0), {
+        headers: {
+          'x-solomd-path': encodeURIComponent(path),
+          'x-solomd-append': '0',
+        },
+      });
+      return;
+    }
+    const encodedPath = encodeURIComponent(path);
+    for (let offset = 0; offset < total; offset += BINARY_WRITE_CHUNK_BYTES) {
+      const end = Math.min(offset + BINARY_WRITE_CHUNK_BYTES, total);
+      const chunk = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+      await invoke('write_binary_file_chunk_raw', chunk, {
+        headers: {
+          'x-solomd-path': encodedPath,
+          'x-solomd-append': offset > 0 ? '1' : '0',
+        },
+      });
+    }
+  }
+
+  async function writeBytesToFile(path: string, bytes: Uint8Array): Promise<void> {
+    if (path.startsWith('content://')) {
+      await invoke('write_binary_file', { path, data: Array.from(bytes) });
+      return;
+    }
+    const total = bytes.byteLength;
+    const encodedPath = encodeURIComponent(path);
+    if (total === 0) {
+      await invoke('write_binary_file_chunk_raw', new Uint8Array(0), {
+        headers: {
+          'x-solomd-path': encodedPath,
+          'x-solomd-append': '0',
+        },
+      });
+      return;
+    }
+    for (let offset = 0; offset < total; offset += BINARY_WRITE_CHUNK_BYTES) {
+      const end = Math.min(offset + BINARY_WRITE_CHUNK_BYTES, total);
+      const chunk = bytes.subarray(offset, end);
+      await invoke('write_binary_file_chunk_raw', chunk, {
+        headers: {
+          'x-solomd-path': encodedPath,
+          'x-solomd-append': offset > 0 ? '1' : '0',
+        },
+      });
     }
   }
 
@@ -369,8 +467,9 @@ export function useExport() {
     const path = await pickWritePath(filename, [{ name: 'Word Document', extensions: ['docx'] }]);
     if (!path) return;
     try {
+      const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
       const blob = await markdownToDocxBlob(
-        ctx.content,
+        expandedContent,
         ctx.baseName,
         ctx.filePath,
         settings.docxPreset,
@@ -380,10 +479,9 @@ export function useExport() {
         settings.exportIncludeTocPage,
         false,
         settings.exportMediaAlign,
+        settings.docxFirstLineIndent,
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      // Tauri 2 serializes Uint8Array as a number array which Rust accepts as Vec<u8>.
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       notifyExportSaved(path, isIOS() ? iosSavedToast(filename) : t('toast.exportedTo', { format: 'DOCX' }));
     } catch (e) {
       console.error(e);
@@ -405,13 +503,14 @@ export function useExport() {
     if (!path) return;
     const tid = toasts.info(t('toast.generatingPdf'), 0);
     try {
+      const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
       const pdfOpts = resolvePdfOptions(
         settings.pdfDefaults,
-        ctx.content,
+        expandedContent,
         userTouchedPdfDefaults(settings.pdfDefaults),
       );
       const blob = await markdownToPdfBlob(
-        ctx.content,
+        expandedContent,
         ctx.baseName,
         pdfOpts,
         ctx.filePath,
@@ -421,10 +520,10 @@ export function useExport() {
           includeOutline: settings.exportHtmlWithNav,
           includeTocPage: settings.exportIncludeTocPage,
           tocTitle: t('settings.pdfDefaults.tocTitle'),
+          renderStyle: settings.renderStyle,
         },
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       toasts.dismiss(tid);
       notifyExportSaved(path, isIOS() ? iosSavedToast(filename) : t('toast.exportedTo', { format: 'PDF' }));
     } catch (e) {
@@ -450,6 +549,7 @@ export function useExport() {
    * width-clamped on paper without any extra CSS.
    */
   async function renderPrintMermaid(container: HTMLElement, dark: boolean) {
+    await renderTldrawBlocksInContainer(container, dark);
     const blocks = container.querySelectorAll('pre > code.language-mermaid');
     if (!blocks.length) return;   // no diagrams: never load the renderer
     // #522 — shared serial queue + theme-keyed cache. `await` still waits
@@ -513,12 +613,13 @@ export function useExport() {
 
     // Strip YAML front matter before rendering — users don't want the
     // metadata block to show up in the printed output.
+    const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
     const pdfOpts = resolvePdfOptions(
       settings.pdfDefaults,
-      ctx.content,
+      expandedContent,
       userTouchedPdfDefaults(settings.pdfDefaults),
     );
-    const stripped = ctx.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+    const stripped = expandedContent.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
     // #347 — optional table-of-contents page (Settings → PDF, or `pdf: toc: true`).
     const source = pdfOpts.toc ? withPdfToc(stripped) : stripped;
     // v4.3.0 issue #77 — same link/image rewriting as the file-export path,
@@ -548,8 +649,12 @@ export function useExport() {
     // #347 — on Windows, move the page margins into the overlay so Chromium's
     // print headers/footers (date, title, URL) have nowhere to draw.
     const { exportMediaAlignCss } = await import('../lib/html-export');
+    const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark');
     const printCss = [
       buildPrintStyle(pdfOpts),
+      settings.renderStyle === 'github'
+        ? buildGithubMarkdownCss('.solomd-print-content', { dark: isDarkPrint })
+        : '',
       exportMediaAlignCss(settings.exportMediaAlign),
       isWindowsDesktop() && !directPath ? buildWindowsPrintFrameStyle(pdfOpts) : '',
     ].filter(Boolean).join('\n');
@@ -572,7 +677,7 @@ export function useExport() {
       try {
         await renderPrintMermaid(
           printContent,
-          printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark'),
+          printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark'),
         );
       } catch (e) {
         // Only reachable if the mermaid chunk itself fails to load (per-diagram
@@ -796,13 +901,13 @@ export function useExport() {
     if (!path) return;
     const tid = toasts.info(t(isSelection ? 'toast.generatingSelectionImage' : 'toast.generatingImage'), 0);
     try {
-      const blob = await markdownToImageBlob(source, ctx.baseName, ctx.filePath, {
+      const expandedSource = await expandEmbeds(source, ctx.filePath);
+      const blob = await markdownToImageBlob(expandedSource, ctx.baseName, ctx.filePath, {
         branding: settings.imageExportBranding,
         codeBlockLineNumbers: settings.codeBlockLineNumbers,
         codeBlockWrap: settings.codeBlockWrap,
       });
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       toasts.dismiss(tid);
       const msg = isIOS()
         ? iosSavedToast(filename)
@@ -831,7 +936,8 @@ export function useExport() {
     // a Save dialog that wrote nothing.
     let blob: Blob;
     try {
-      blob = await markdownToImageBlob(source, ctx.baseName, ctx.filePath, {
+      const expandedSource = await expandEmbeds(source, ctx.filePath);
+      blob = await markdownToImageBlob(expandedSource, ctx.baseName, ctx.filePath, {
         branding: settings.imageExportBranding,
       });
     } catch (e) {
@@ -876,8 +982,7 @@ export function useExport() {
         toasts.error(t('toast.copyImageFailed', { error: String(clipboardError) }));
         return;
       }
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       toasts.success(isIOS() ? iosSavedToast(filename) : t('toast.clipboardSavedPng'));
     } catch (e2) {
       toasts.error(t('toast.copyImageFailed', { error: String(e2) }));
@@ -913,12 +1018,13 @@ export function useExport() {
     });
     await prev;
     try {
+      const expandedContent = await expandEmbeds(opts.content, opts.filePath);
       const pdfOpts = resolvePdfOptions(
         settings.pdfDefaults,
-        opts.content,
+        expandedContent,
         userTouchedPdfDefaults(settings.pdfDefaults),
       );
-      const stripped = opts.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+      const stripped = expandedContent.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
       const wantToc =
         typeof opts.includeTocPage === 'boolean' ? opts.includeTocPage : pdfOpts.toc;
       const prepared = wantToc
@@ -949,7 +1055,14 @@ export function useExport() {
 
       const printTheme = settings.printTheme || 'light';
       const { exportMediaAlignCss } = await import('../lib/html-export');
-      const printCss = `${buildPrintStyle(pdfOpts)}\n${exportMediaAlignCss(settings.exportMediaAlign)}`;
+      const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark');
+      const printCss = [
+        buildPrintStyle(pdfOpts),
+        settings.renderStyle === 'github'
+          ? buildGithubMarkdownCss('.solomd-print-content', { dark: isDarkPrint })
+          : '',
+        exportMediaAlignCss(settings.exportMediaAlign),
+      ].filter(Boolean).join('\n');
       const { overlay: printOverlay, content: printContent, cleanup } = mountPrintOverlay(
         body,
         printTheme,
@@ -965,7 +1078,7 @@ export function useExport() {
           try {
             await renderPrintMermaid(
               printContent,
-              printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark'),
+              printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark'),
             );
           } catch (e) {
             console.error('[pdf-print] mermaid render failed', e);
@@ -1044,7 +1157,7 @@ export function useExport() {
     baseName: string;
     filePath?: string;
     outputPath: string;
-    format: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack';
+    format: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
     includeBookmarks?: boolean;
     includeTocPage?: boolean;
     htmlPaginated?: boolean;
@@ -1065,13 +1178,17 @@ export function useExport() {
       htmlContentWidth = settings.exportHtmlContentWidth,
       isMergedBook = false,
     } = input;
+    const resolvedContent =
+      format === 'textpack' || format === 'mdz'
+        ? content
+        : await expandEmbeds(content, filePath);
     if (format === 'epub' || format === 'odt' || format === 'latex' || format === 'rtf') {
       const { preprocessMarkdown } = await import('../lib/markdown');
       const { buildPandocFromArg, prepareMarkdownForPandoc } = await import('../lib/pandoc-markdown');
       const { pandocResourcePaths } = await import('../lib/pandoc-resource-paths');
       const { useWorkspaceStore } = await import('../stores/workspace');
       const workspace = useWorkspaceStore();
-      let cleanedMarkdown = prepareMarkdownForPandoc(preprocessMarkdown(content));
+      let cleanedMarkdown = prepareMarkdownForPandoc(preprocessMarkdown(resolvedContent));
       // #578 — Render Mermaid fences to high-DPI PNG data URIs before Pandoc
       // runs so EPUB / ODT / RTF exports display real diagrams instead of raw code.
       if (format === 'epub' || format === 'odt' || format === 'rtf') {
@@ -1119,40 +1236,64 @@ export function useExport() {
       });
       return;
     }
-    if (format === 'textpack') {
+    if (format === 'textpack' || format === 'mdz') {
       const { rewriteMarkdownForTextBundle, createTextPackArchive } = await import('../lib/textbundle');
       const { rewrittenMarkdown, assets } = rewriteMarkdownForTextBundle(content);
-      const assetBytes: Record<string, Uint8Array> = {};
-      const noteDir = filePath
-        ? filePath.slice(0, Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')))
-        : '';
+      const assetPairs: Array<[string, string]> = [];
+      // #768 — Resolve both standard note-relative paths AND Obsidian vault-root-relative
+      // paths (via primary + fallback candidates checked against `fs_files_exist`).
       for (const ref of assets) {
-        let absPath = ref.rawPath;
-        try {
-          absPath = decodeURIComponent(absPath);
-        } catch {
-          // keep raw
-        }
-        if (!absPath.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(absPath) && noteDir) {
-          const sep = noteDir.includes('\\') ? '\\' : '/';
-          absPath = `${noteDir}${sep}${absPath.replace(/^\.[\\/]/, '').replace(/[\\/]/g, sep)}`;
-        }
-        try {
-          const bytes = await invoke<number[]>('read_binary_file', { path: absPath });
-          if (bytes && bytes.length > 0) {
-            assetBytes[ref.bundleFileName] = new Uint8Array(bytes);
+        const primary = resolveImagePath(ref.rawPath, null, filePath);
+        const candidates = [primary, ...resolveImageFallbackPaths(ref.rawPath, null, filePath)];
+        let chosen = primary;
+        if (candidates.length > 1) {
+          try {
+            const existsList = await invoke<boolean[]>('fs_files_exist', { paths: candidates });
+            const hitIdx = existsList.findIndex(Boolean);
+            if (hitIdx >= 0) chosen = candidates[hitIdx];
+          } catch {
+            // Fall back to primary if IPC check is unavailable
           }
+        }
+        assetPairs.push([ref.bundleFileName, chosen]);
+      }
+      // #798 — Export a fresh conforming `.mdz` archive (manifest.json + index.md + assets/).
+      if (format === 'mdz') {
+        await invoke('export_mdz_archive', {
+          outputPath,
+          markdown: rewrittenMarkdown,
+          assets: assetPairs,
+          title: baseName || null,
+        });
+        return;
+      }
+      // #735 — Stream `.textpack` creation natively in Rust for filesystem targets so
+      // 170MB+ bundles never materialize hundreds of MB of assets in WebView2 JS memory.
+      if (!outputPath.startsWith('content://')) {
+        await invoke('repack_textpack', {
+          outputPath,
+          markdown: rewrittenMarkdown,
+          assets: assetPairs,
+        });
+        return;
+      }
+      const assetBytes: Record<string, Uint8Array> = {};
+      for (const [bundleFileName, absPath] of assetPairs) {
+        try {
+          const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('read_binary_file_raw', { path: absPath });
+          const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
+          if (bytes.length > 0) assetBytes[bundleFileName] = bytes;
         } catch {
           // Skip missing local asset
         }
       }
       const zipBuf = createTextPackArchive(rewrittenMarkdown, assetBytes);
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(zipBuf) });
+      await writeBytesToFile(outputPath, zipBuf);
       return;
     }
     if (format === 'html') {
       const html = await buildStandaloneHtml({
-        content,
+        content: resolvedContent,
         title: baseName,
         filePath,
         plantumlServer: plantumlServer(),
@@ -1164,6 +1305,7 @@ export function useExport() {
         contentWidth: htmlContentWidth,
         withTocPage: includeTocPage,
         mediaAlign: settings.exportMediaAlign,
+        renderStyle: settings.renderStyle,
         lang: settings.language,
       });
       await invoke('write_file', { path: outputPath, content: html, encoding: 'UTF-8' });
@@ -1171,7 +1313,7 @@ export function useExport() {
     }
     if (format === 'docx') {
       const blob = await markdownToDocxBlob(
-        content,
+        resolvedContent,
         baseName,
         filePath,
         settings.docxPreset,
@@ -1181,14 +1323,14 @@ export function useExport() {
         includeTocPage,
         isMergedBook,
         settings.exportMediaAlign,
+        settings.docxFirstLineIndent,
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(buffer) });
+      await writeBlobToFile(outputPath, blob);
       return;
     }
     if (format === 'pdf' && !isMobile()) {
       await exportMarkdownToVectorPdfFile({
-        content,
+        content: resolvedContent,
         baseName,
         filePath,
         outputPath,
@@ -1201,11 +1343,11 @@ export function useExport() {
     if (format === 'pdf' || format === 'pdf-image') {
       const pdfOpts = resolvePdfOptions(
         settings.pdfDefaults,
-        content,
+        resolvedContent,
         userTouchedPdfDefaults(settings.pdfDefaults),
       );
       const blob = await markdownToPdfBlob(
-        content,
+        resolvedContent,
         baseName,
         pdfOpts,
         filePath,
@@ -1216,26 +1358,25 @@ export function useExport() {
           includeTocPage,
           tocTitle: t('settings.pdfDefaults.tocTitle'),
           coverTitle: isMergedBook ? baseName : undefined,
+          renderStyle: settings.renderStyle,
         },
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(buffer) });
+      await writeBlobToFile(outputPath, blob);
       return;
     }
     if (format === 'png') {
-      const blob = await markdownToImageBlob(content, baseName, filePath, {
+      const blob = await markdownToImageBlob(resolvedContent, baseName, filePath, {
         branding: settings.imageExportBranding,
         codeBlockLineNumbers: settings.codeBlockLineNumbers,
         codeBlockWrap: settings.codeBlockWrap,
       });
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(buffer) });
+      await writeBlobToFile(outputPath, blob);
     }
   }
 
   function openCustomExportDialog(preset?: {
     scope?: 'current' | 'folder';
-    format?: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack';
+    format?: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
   }) {
     window.dispatchEvent(new CustomEvent('solomd:open-custom-export', { detail: preset }));
   }

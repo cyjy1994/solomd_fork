@@ -87,6 +87,29 @@ fn with_optional_bearer(rb: reqwest::RequestBuilder, key: &str) -> reqwest::Requ
     }
 }
 
+/// #659 — Attach provider-specific required headers (e.g. OpenCode Go requires
+/// `x-opencode-session` and a non-empty `User-Agent` or returns 400 MissingSessionID).
+fn with_provider_headers(
+    rb: reqwest::RequestBuilder,
+    provider: &str,
+    base: &str,
+    session_id: &str,
+) -> reqwest::RequestBuilder {
+    let is_opencode_go = provider.eq_ignore_ascii_case("opencode-go")
+        || base.to_ascii_lowercase().contains("opencode.ai/zen/go");
+    if is_opencode_go {
+        let sid = if session_id.trim().is_empty() {
+            "ses_solomd_default".to_string()
+        } else {
+            format!("ses_solomd_{}", session_id.trim())
+        };
+        rb.header("x-opencode-session", sid)
+            .header("user-agent", format!("opencode/1.0 SoloMD/{}", env!("CARGO_PKG_VERSION")))
+    } else {
+        rb
+    }
+}
+
 /// Clean up a user-typed OpenAI-compatible base URL.
 ///
 /// The convention (same as the OpenAI SDK) is that the base already carries
@@ -193,6 +216,12 @@ pub struct RewriteRequest {
     /// stuck on "Rewriting…" with no visible feedback.
     #[serde(default)]
     pub request_id: Option<String>,
+    /// #849 — Optional custom keychain slot for multi-profile configurations.
+    #[serde(default)]
+    pub key_slot: Option<String>,
+    /// #849 — Optional reasoning effort (`"default"` | `"low"` | `"medium"` | `"high"`).
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
 }
 
 /// v4.0 pillar 1 — Inline Agent Panel chat message.
@@ -251,6 +280,52 @@ pub struct ChatRequest {
     /// "streaming…" with no visible feedback.
     #[serde(default)]
     pub request_id: Option<String>,
+    /// #849 — Optional custom keychain slot for multi-profile configurations.
+    #[serde(default)]
+    pub key_slot: Option<String>,
+    /// #849 — Optional reasoning effort (`"default"` | `"low"` | `"medium"` | `"high"`).
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
+}
+
+fn normalize_thinking_effort(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => Some("low"),
+        Some("medium") => Some("medium"),
+        Some("high") => Some("high"),
+        _ => None,
+    }
+}
+
+fn anthropic_thinking_budget(raw: Option<&str>) -> Option<(u64, u64)> {
+    match normalize_thinking_effort(raw) {
+        Some("low") => Some((1024, 5120)),
+        Some("medium") => Some((4096, 8192)),
+        Some("high") => Some((12000, 16384)),
+        _ => None,
+    }
+}
+
+fn resolve_request_api_key(
+    format: &str,
+    provider: &str,
+    key_slot: Option<&str>,
+) -> Result<String, String> {
+    if format == "ollama" {
+        return Ok(String::new());
+    }
+    if let Some(slot) = key_slot.map(str::trim).filter(|s| !s.is_empty() && *s != provider) {
+        if let Ok(k) = read_key(slot) {
+            if !k.is_empty() {
+                return Ok(k);
+            }
+        }
+    }
+    if is_keyless_provider(provider) {
+        Ok(read_key(provider).unwrap_or_default())
+    } else {
+        read_key(provider)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,6 +458,7 @@ fn drop_cancel_flag(id: &str) {
 /// text on failure so the UI can show it verbatim.
 async fn openai_chat_ping(
     client: &reqwest::Client,
+    provider: &str,
     base: &str,
     key: &str,
     model: Option<&str>,
@@ -397,7 +473,7 @@ async fn openai_chat_ping(
         "max_tokens": 1,
         "messages": [{"role": "user", "content": "ping"}]
     });
-    let res = with_optional_bearer(client.post(&url), key)
+    let res = with_provider_headers(with_optional_bearer(client.post(&url), key), provider, base, "verify")
         .json(&body)
         .send()
         .await
@@ -438,15 +514,12 @@ pub async fn ai_verify_key(
             Err(e) => return Err(e),
         },
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = ai_http_client(Duration::from_secs(15)).map_err(|e| e.to_string())?;
     match format.as_str() {
         "openai" => {
             let base = openai_base(base_url.as_deref());
             let url = format!("{base}/models");
-            let res = with_optional_bearer(client.get(&url), &key_str)
+            let res = with_provider_headers(with_optional_bearer(client.get(&url), &key_str), &provider, &base, "verify")
                 .send()
                 .await
                 .map_err(|e| format!("network: {e}"))?;
@@ -474,7 +547,7 @@ pub async fn ai_verify_key(
             // completions work fine, and refusing to verify left those
             // users unable to finish setup. Ask the endpoint the question
             // that actually matters instead.
-            match openai_chat_ping(&client, &base, &key_str, model.as_deref()).await {
+            match openai_chat_ping(&client, &provider, &base, &key_str, model.as_deref()).await {
                 Ok(msg) => Ok(msg),
                 Err(ping_err) => Err(format!(
                     "HTTP {status}: {} · {ping_err}",
@@ -562,83 +635,208 @@ pub struct ModelProbe {
     pub error: Option<String>,
 }
 
-/// `GET {base}/models` against an OpenAI-compatible server and return the
-/// model ids it advertises. Used by the AI Settings connection pill for
-/// self-hosted servers (llama.cpp, LM Studio, vLLM, Ollama's /v1 shim);
-/// hosted providers use `ai_verify_key` instead, which checks the key.
+/// Drops a trailing version segment (`https://host/v1` → `https://host`) so a
+/// root-level probe can be tried as a fallback.
+fn strip_version_segment(base: &str) -> Option<String> {
+    let trimmed = base.trim_end_matches('/');
+    let (head, last) = trimmed.rsplit_once('/')?;
+    let last_l = last.to_ascii_lowercase();
+    let is_version = last_l.is_ascii()
+        && last_l.starts_with('v')
+        && last_l.len() <= 8
+        && last_l[1..].starts_with(|c: char| c.is_ascii_digit());
+    if is_version && !head.is_empty() {
+        Some(head.to_string())
+    } else {
+        None
+    }
+}
+
+/// Addresses to try when asking for the model list. Gateways disagree here:
+/// most accept `{base}/models`; some only expose `/models` at the root (a
+/// base that already ends in `/v1` then 404s); host-root bases may expose
+/// `{base}/v1/models`; others use `{base}/model/list` or `{base}/models/list`.
+/// Every candidate is tried instead of betting on a single path.
+fn model_probe_candidates(base: &str) -> Vec<String> {
+    let b = base.trim_end_matches('/').to_string();
+    let mut out = vec![format!("{b}/models")];
+    if let Some(root) = strip_version_segment(&b) {
+        out.push(format!("{root}/models"));
+        out.push(format!("{root}/v1/models"));
+    } else {
+        out.push(format!("{b}/v1/models"));
+    }
+    out.push(format!("{b}/model/list"));
+    out.push(format!("{b}/models/list"));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|u| seen.insert(u.clone()));
+    out
+}
+
+/// Pulls model ids out of the many JSON shapes gateways actually return:
+/// `{data:[{id}]}` (OpenAI), a bare array, `{models:[{name}]}`,
+/// `{result:[...]}`, `{data:{models:[...]}}` … Items may be plain strings or
+/// objects carrying `id` / `name` / `model` / `model_id`.
+fn extract_model_ids(v: &Value) -> Vec<String> {
+    fn ids_of(arr: &[Value]) -> Vec<String> {
+        arr.iter()
+            .filter_map(|m| {
+                m.get("id")
+                    .or_else(|| m.get("name"))
+                    .or_else(|| m.get("model"))
+                    .or_else(|| m.get("model_id"))
+                    .and_then(|x| x.as_str())
+                    .or_else(|| m.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect()
+    }
+    fn looks_like_models(arr: &[Value]) -> bool {
+        arr.is_empty() || arr.iter().all(|m| m.is_object() || m.is_string())
+    }
+    fn walk(v: &Value, depth: usize, out: &mut Vec<String>) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        if let Some(arr) = v.as_array() {
+            if !arr.is_empty() && looks_like_models(arr) {
+                let ids = ids_of(arr);
+                if !ids.is_empty() {
+                    out.extend(ids);
+                    return true;
+                }
+            }
+            for item in arr {
+                if walk(item, depth + 1, out) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if v.is_object() {
+            for key in [
+                "data",
+                "models",
+                "result",
+                "list",
+                "items",
+                "model_list",
+                "modelList",
+            ] {
+                if let Some(child) = v.get(key) {
+                    if walk(child, depth + 1, out) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    let mut out = Vec::new();
+    walk(v, 0, &mut out);
+    // De-duplicate, keeping the gateway's order.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|m| seen.insert(m.clone()));
+    out
+}
+
+/// Probes several `{base}/models`-style addresses and accepts the JSON shapes
+/// gateways actually return. The previous implementation only hit
+/// `{base}/models` and required `data[].id`, so relay / gateway services
+/// (corporate proxies, agnes, llm-all.pro …) failed with "no models" or
+/// "bad JSON" and the UI only showed a bare "verification failed".
 #[tauri::command]
 pub async fn ai_list_models(provider: String, base_url: Option<String>) -> ModelProbe {
     let base = openai_base(base_url.as_deref());
-    let url = format!("{base}/models");
     let key = read_key(&provider).unwrap_or_default();
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .connect_timeout(Duration::from_secs(6))
-        .build()
-    {
+    let client = match ai_http_client(Duration::from_secs(6)) {
         Ok(c) => c,
         Err(e) => {
             return ModelProbe {
-                url,
-                error: Some(e.to_string()),
+                url: format!("{base}/models"),
+                error: Some(e),
                 ..Default::default()
             }
         }
     };
 
-    let resp = match with_optional_bearer(client.get(&url), &key).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return ModelProbe {
-                url,
-                error: Some(format!("{e}")),
-                ..Default::default()
+    let mut attempts: Vec<String> = Vec::new();
+    let mut empty_success: Option<String> = None;
+
+    for url in model_probe_candidates(&base) {
+        let resp = with_provider_headers(
+            with_optional_bearer(client.get(&url), &key),
+            &provider,
+            &base,
+            "models",
+        )
+        .send()
+        .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                attempts.push(format!("{url} → network error: {e}"));
+                continue;
             }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            attempts.push(format!(
+                "{url} → HTTP {status}: {}",
+                truncate(txt.trim(), 100)
+            ));
+            continue;
         }
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        let txt = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.unwrap_or_default();
+        let json: Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                // Several gateways answer an unknown path with their HTML
+                // landing page and a 200; this used to be reported as
+                // "bad JSON", which told the user nothing actionable.
+                attempts.push(format!(
+                    "{url} → not JSON (likely the HTML landing page): {}",
+                    truncate(body.trim(), 60)
+                ));
+                continue;
+            }
+        };
+        let models = extract_model_ids(&json);
+        if !models.is_empty() {
+            return ModelProbe {
+                ok: true,
+                models,
+                url,
+                error: None,
+            };
+        }
+        attempts.push(format!("{url} → 200 but no model ids parsed"));
+        if empty_success.is_none() {
+            empty_success = Some(url);
+        }
+    }
+
+    // A reachable endpoint that lists zero models is still a valid answer —
+    // keep it `ok` so the panel reports "0 models" instead of a failure.
+    if let Some(url) = empty_success {
         return ModelProbe {
+            ok: true,
+            models: Vec::new(),
             url,
-            error: Some(format!("HTTP {status}: {}", truncate(&txt, 160))),
-            ..Default::default()
+            error: None,
         };
     }
-    let json: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            return ModelProbe {
-                url,
-                error: Some(format!("bad JSON: {e}")),
-                ..Default::default()
-            }
-        }
-    };
-    // OpenAI shape is `{ "data": [ { "id": "..." } ] }`; a few forks answer
-    // with a bare array. Accept both.
-    let arr = json
-        .get("data")
-        .and_then(|d| d.as_array())
-        .or_else(|| json.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let models = arr
-        .iter()
-        .filter_map(|m| {
-            m.get("id")
-                .and_then(|v| v.as_str())
-                .or_else(|| m.as_str())
-                .map(|s| s.to_string())
-        })
-        .collect::<Vec<_>>();
 
     ModelProbe {
-        ok: true,
-        models,
-        url,
-        error: None,
+        url: format!("{base}/models"),
+        error: Some(format!(
+            "no model list found — tried {}",
+            attempts.join(" | ")
+        )),
+        ..Default::default()
     }
 }
 
@@ -976,17 +1174,11 @@ pub async fn ai_chat(app: AppHandle, request: ChatRequest) -> Result<String, Str
 
     // Ollama and self-hosted OpenAI-compatible servers have no account
     // behind them: an absent key is the normal case, not a failure.
-    let api_key = if format == "ollama" {
-        String::new()
-    } else if is_keyless_provider(&request.provider) {
-        read_key(&request.provider).unwrap_or_default()
-    } else {
-        match read_key(&request.provider) {
-            Ok(k) => k,
-            Err(e) => {
-                drop_cancel_flag(&request_id);
-                return Err(e);
-            }
+    let api_key = match resolve_request_api_key(&format, &request.provider, request.key_slot.as_deref()) {
+        Ok(k) => k,
+        Err(e) => {
+            drop_cancel_flag(&request_id);
+            return Err(e);
         }
     };
 
@@ -1166,17 +1358,11 @@ pub async fn ai_rewrite(app: AppHandle, request: RewriteRequest) -> Result<Strin
 
     // Ollama and self-hosted OpenAI-compatible servers don't need a key —
     // every hosted provider does.
-    let api_key = if format == "ollama" {
-        String::new()
-    } else if is_keyless_provider(&request.provider) {
-        read_key(&request.provider).unwrap_or_default()
-    } else {
-        match read_key(&request.provider) {
-            Ok(k) => k,
-            Err(e) => {
-                drop_cancel_flag(&request_id);
-                return Err(e);
-            }
+    let api_key = match resolve_request_api_key(&format, &request.provider, request.key_slot.as_deref()) {
+        Ok(k) => k,
+        Err(e) => {
+            drop_cancel_flag(&request_id);
+            return Err(e);
         }
     };
 
@@ -1225,13 +1411,142 @@ fn build_user_message(req: &RewriteRequest) -> String {
     format!("{}\n\nText:\n{}", req.user, req.selection)
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        // Generous timeout per request; streaming connections can be long.
-        .timeout(Duration::from_secs(180))
+/// Reads the Windows system proxy from the registry
+/// (`HKCU\...\Internet Settings`, the same values the "Proxy settings" page
+/// writes). reqwest only honours `HTTP(S)_PROXY` / `ALL_PROXY` environment
+/// variables, so users who turn the proxy on from Windows Settings (Clash,
+/// v2ray, corporate gateways) get **no** proxy here — every request goes
+/// direct and remote endpoints time out, which surfaces in the UI as
+/// "verification failed" / "no models".
+#[cfg(windows)]
+fn windows_system_proxy() -> Option<(String, Option<String>)> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    let server = server.trim().to_string();
+    if server.is_empty() {
+        return None;
+    }
+    // ProxyServer is either "host:port" or
+    // "http=host:port;https=host:port;ftp=..."
+    let pick = |scheme: &str| -> Option<String> {
+        server.split(';').find_map(|part| {
+            part.trim()
+                .strip_prefix(&format!("{scheme}="))
+                .map(|rest| rest.trim().to_string())
+        })
+    };
+    let raw = pick("https")
+        .or_else(|| pick("http"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            server
+                .split(';')
+                .map(|p| p.trim())
+                .find(|p| !p.is_empty() && !p.contains('='))
+                .unwrap_or("")
+                .to_string()
+        });
+    if raw.is_empty() {
+        return None;
+    }
+    let url = if raw.contains("://") {
+        raw
+    } else {
+        format!("http://{raw}")
+    };
+    let bypass: Option<String> = key.get_value("ProxyOverride").ok();
+    Some((url, bypass))
+}
+
+/// Cached HTTP clients keyed by `(timeout_secs, chosen_proxy, bypass)` so
+/// macOS doesn't pay a ~3-4s Keychain root-cert scan on every AI request when
+/// `rustls-tls-native-roots` is enabled (#866), while still picking up any
+/// runtime proxy change immediately.
+static AI_HTTP_CLIENT_CACHE: Lazy<
+    Mutex<HashMap<(u64, Option<String>, Option<String>), reqwest::Client>>,
+> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// HTTP client that honours the environment proxies and, on Windows, the
+/// system proxy as well. Environment variables win; localhost always stays
+/// direct, and the system bypass list is merged into the no-proxy set.
+fn ai_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    let mut env_proxy: Option<String> = None;
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                env_proxy = Some(v);
+                break;
+            }
+        }
+    }
+    #[cfg(windows)]
+    let sys = windows_system_proxy();
+    #[cfg(not(windows))]
+    let sys: Option<(String, Option<String>)> = None;
+
+    let chosen = env_proxy.or_else(|| sys.as_ref().map(|(u, _)| u.clone()));
+    let bypass = sys.as_ref().and_then(|(_, b)| b.clone());
+    let cache_key = (timeout.as_secs(), chosen.clone(), bypass.clone());
+    if let Ok(guard) = AI_HTTP_CLIENT_CACHE.lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
         .connect_timeout(Duration::from_secs(20))
+        // Disable reqwest's implicit env-proxy so it is added exactly once
+        // below (otherwise env + explicit proxy stack into two hops).
+        .no_proxy();
+
+    if let Some(p) = chosen {
+        let mut proxy = reqwest::Proxy::all(&p).map_err(|e| format!("bad proxy {p}: {e}"))?;
+        let mut no = String::from("localhost,127.0.0.1,[::1],0.0.0.0");
+        if let Some(bypass_str) = bypass.as_ref() {
+            for item in bypass_str.split(';') {
+                let item = item.trim();
+                if item.is_empty() || item == "<local>" {
+                    continue;
+                }
+                no.push(',');
+                no.push_str(item);
+            }
+        }
+        if let Some(np) = reqwest::NoProxy::from_string(&no) {
+            proxy = proxy.no_proxy(Some(np));
+        }
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
         .build()
-        .map_err(|e| format!("http client init failed: {e}"))
+        .map_err(|e| format!("http client init failed: {e}"))?;
+    if let Ok(mut guard) = AI_HTTP_CLIENT_CACHE.lock() {
+        guard.insert(cache_key, client.clone());
+    }
+    Ok(client)
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    // Generous timeout per request; streaming connections can be long.
+    ai_http_client(Duration::from_secs(180))
 }
 
 fn cancelled() -> String {
@@ -1266,22 +1581,43 @@ async fn run_openai(
     // The Rust side just appends `/chat/completions`.
     let url = format!("{base}/chat/completions");
 
-    let body = serde_json::json!({
-        "model": req.model,
-        "stream": true,
-        "messages": [
-            {"role": "system", "content": req.system},
-            {"role": "user", "content": build_user_message(req)},
-        ],
-    });
+    let effort = normalize_thinking_effort(req.thinking_effort.as_deref());
+    let build_rewrite_body = |with_effort: bool| -> Value {
+        let mut b = serde_json::json!({
+            "model": req.model,
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": req.system},
+                {"role": "user", "content": build_user_message(req)},
+            ],
+        });
+        if with_effort {
+            if let Some(eff) = effort {
+                b["reasoning_effort"] = Value::String(eff.to_string());
+            }
+        }
+        b
+    };
 
     let client = http_client()?;
-    let resp = with_optional_bearer(client.post(&url), api_key)
+    let mut resp = with_provider_headers(with_optional_bearer(client.post(&url), api_key), &req.provider, &base, request_id)
         .header("content-type", "application/json")
-        .json(&body)
+        .json(&build_rewrite_body(effort.is_some()))
         .send()
         .await
         .map_err(|e| format!("openai request failed: {e}"))?;
+
+    if !resp.status().is_success() && effort.is_some() {
+        let status = resp.status();
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            resp = with_provider_headers(with_optional_bearer(client.post(&url), api_key), &req.provider, &base, request_id)
+                .header("content-type", "application/json")
+                .json(&build_rewrite_body(false))
+                .send()
+                .await
+                .map_err(|e| format!("openai request failed: {e}"))?;
+        }
+    }
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1366,7 +1702,7 @@ async fn run_chat_openai(
     });
 
     let client = http_client()?;
-    let resp = with_optional_bearer(client.post(&url), api_key)
+    let resp = with_provider_headers(with_optional_bearer(client.post(&url), api_key), &req.provider, &base, request_id)
         .header("content-type", "application/json")
         .json(&body)
         .send()
@@ -1445,26 +1781,54 @@ async fn run_anthropic(
         .unwrap_or_else(|| "https://api.anthropic.com".to_string());
     let url = format!("{base}/v1/messages");
 
-    let body = serde_json::json!({
-        "model": req.model,
-        "system": req.system,
-        "messages": [
-            {"role": "user", "content": build_user_message(req)},
-        ],
-        "stream": true,
-        "max_tokens": 4096,
-    });
+    let thinking_cfg = anthropic_thinking_budget(req.thinking_effort.as_deref());
+    let build_anth_body = |with_thinking: bool| -> Value {
+        let mut b = serde_json::json!({
+            "model": req.model,
+            "system": req.system,
+            "messages": [
+                {"role": "user", "content": build_user_message(req)},
+            ],
+            "stream": true,
+            "max_tokens": 4096,
+        });
+        if with_thinking {
+            if let Some((budget, max_tok)) = thinking_cfg {
+                b["max_tokens"] = serde_json::json!(max_tok);
+                b["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+        }
+        b
+    };
 
     let client = http_client()?;
-    let resp = client
+    let mut resp = client
         .post(&url)
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
-        .json(&body)
+        .json(&build_anth_body(thinking_cfg.is_some()))
         .send()
         .await
         .map_err(|e| format!("anthropic request failed: {e}"))?;
+
+    if !resp.status().is_success() && thinking_cfg.is_some() {
+        let status = resp.status();
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            resp = client
+                .post(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .json(&build_anth_body(false))
+                .send()
+                .await
+                .map_err(|e| format!("anthropic request failed: {e}"))?;
+        }
+    }
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -2179,27 +2543,55 @@ async fn anthropic_one_turn(
         .unwrap_or_else(|| "https://api.anthropic.com".to_string());
     let url = format!("{base}/v1/messages");
 
-    let mut body = serde_json::json!({
-        "model": req.model,
-        "system": system_str,
-        "messages": history,
-        "stream": true,
-        "max_tokens": 4096,
-    });
-    if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-        body["tools"] = tools.clone();
-    }
+    let thinking_cfg = anthropic_thinking_budget(req.thinking_effort.as_deref());
+    let build_turn_body = |with_thinking: bool| -> Value {
+        let mut b = serde_json::json!({
+            "model": req.model,
+            "system": system_str,
+            "messages": history,
+            "stream": true,
+            "max_tokens": 4096,
+        });
+        if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            b["tools"] = tools.clone();
+        }
+        if with_thinking {
+            if let Some((budget, max_tok)) = thinking_cfg {
+                b["max_tokens"] = serde_json::json!(max_tok);
+                b["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+        }
+        b
+    };
 
     let client = http_client()?;
-    let resp = client
+    let mut resp = client
         .post(&url)
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
-        .json(&body)
+        .json(&build_turn_body(thinking_cfg.is_some()))
         .send()
         .await
         .map_err(|e| format!("anthropic request failed: {e}"))?;
+
+    if !resp.status().is_success() && thinking_cfg.is_some() {
+        let status = resp.status();
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            resp = client
+                .post(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .json(&build_turn_body(false))
+                .send()
+                .await
+                .map_err(|e| format!("anthropic request failed: {e}"))?;
+        }
+    }
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -2642,7 +3034,8 @@ async fn openai_one_turn(
     // server didn't recognise the field. See STREAM_OPTIONS_UNSUPPORTED.
     let cache_key = stream_options_cache_key(&req.provider, &base);
     let include_stream_options = !stream_options_unsupported(&cache_key);
-    let build_body = |with_options: bool| -> Value {
+    let effort = normalize_thinking_effort(req.thinking_effort.as_deref());
+    let build_body = |with_options: bool, with_effort: bool| -> Value {
         let mut b = serde_json::json!({
             "model": req.model,
             "stream": true,
@@ -2659,16 +3052,32 @@ async fn openai_one_turn(
         if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
             b["tools"] = tools.clone();
         }
+        if with_effort {
+            if let Some(eff) = effort {
+                b["reasoning_effort"] = Value::String(eff.to_string());
+            }
+        }
         b
     };
 
     let client = http_client()?;
+    let provider_name = req.provider.clone();
+    let base_for_req = base.clone();
+    let req_id_for_req = request_id.to_string();
     let send_once = |body: Value| {
         let url = url.clone();
         let api_key = api_key.to_string();
         let client = client.clone();
+        let provider_name = provider_name.clone();
+        let base_for_req = base_for_req.clone();
+        let req_id_for_req = req_id_for_req.clone();
         async move {
-            with_optional_bearer(client.post(&url), &api_key)
+            with_provider_headers(
+                with_optional_bearer(client.post(&url), &api_key),
+                &provider_name,
+                &base_for_req,
+                &req_id_for_req,
+            )
                 .header("content-type", "application/json")
                 .json(&body)
                 .send()
@@ -2677,37 +3086,41 @@ async fn openai_one_turn(
         }
     };
 
-    let mut resp = send_once(build_body(include_stream_options)).await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        // Retry once without `stream_options` if the server complained
-        // about it — single substring match keeps detection cheap and
-        // robust across "unknown body param", "unknown field",
-        // "include_usage not supported", etc. Cache the result so we
-        // skip the bad first request next time.
-        if status == reqwest::StatusCode::BAD_REQUEST && include_stream_options {
-            let txt = resp.text().await.unwrap_or_default();
-            let lower = txt.to_lowercase();
-            if lower.contains("stream_options")
-                || lower.contains("include_usage")
-                || lower.contains("unknown")
-            {
-                mark_stream_options_unsupported(&cache_key);
-                resp = send_once(build_body(false)).await?;
-                if !resp.status().is_success() {
-                    let s = resp.status();
-                    let t = resp.text().await.unwrap_or_default();
-                    return Err(format!("openai {s}: {t}"));
-                }
-            } else {
-                return Err(format!("openai {status}: {txt}"));
-            }
-        } else {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(format!("openai {status}: {txt}"));
+    let mut cur_with_options = include_stream_options;
+    let mut cur_with_effort = effort.is_some();
+    let resp = loop {
+        let candidate = send_once(build_body(cur_with_options, cur_with_effort)).await?;
+        if candidate.status().is_success() {
+            break candidate;
         }
-    }
+        let status = candidate.status();
+        let txt = candidate.text().await.unwrap_or_default();
+        let lower = txt.to_lowercase();
+        if (status == reqwest::StatusCode::BAD_REQUEST
+            || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+            && cur_with_effort
+            && (lower.contains("reasoning_effort")
+                || lower.contains("reasoning")
+                || lower.contains("unknown")
+                || lower.contains("unsupported")
+                || lower.contains("unrecognized")
+                || lower.contains("extra_forbidden"))
+        {
+            cur_with_effort = false;
+            continue;
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && cur_with_options
+            && (lower.contains("stream_options")
+                || lower.contains("include_usage")
+                || lower.contains("unknown"))
+        {
+            mark_stream_options_unsupported(&cache_key);
+            cur_with_options = false;
+            continue;
+        }
+        return Err(format!("openai {status}: {txt}"));
+    };
 
     // DEBUG (gemini thought_signature hunt): if the env var is set, dump
     // every raw SSE line to that file so we can see what fields Gemini's
@@ -2936,6 +3349,8 @@ mod tests {
             workspace: None,
             tool_loop_cap: None,
             request_id: None,
+            key_slot: None,
+            thinking_effort: None,
         }
     }
 
@@ -3078,6 +3493,8 @@ mod tests {
             selection: "sel".to_string(),
             base_url: None,
             request_id: Some("xyz".to_string()),
+            key_slot: None,
+            thinking_effort: None,
         };
         assert_eq!(pick(&with_id), "xyz");
 
@@ -3109,6 +3526,17 @@ mod tests {
         assert!(!stream_options_unsupported(&key));
         mark_stream_options_unsupported(&key);
         assert!(stream_options_unsupported(&key));
+    }
+
+    #[test]
+    fn issue_849_thinking_effort_mapping() {
+        assert_eq!(super::normalize_thinking_effort(None), None);
+        assert_eq!(super::normalize_thinking_effort(Some("default")), None);
+        assert_eq!(super::normalize_thinking_effort(Some("LOW")), Some("low"));
+        assert_eq!(super::normalize_thinking_effort(Some("medium")), Some("medium"));
+        assert_eq!(super::normalize_thinking_effort(Some("high")), Some("high"));
+        assert_eq!(super::anthropic_thinking_budget(Some("low")), Some((1024, 5120)));
+        assert_eq!(super::anthropic_thinking_budget(Some("high")), Some((12000, 16384)));
     }
 
     // ---- #261: verifying an endpoint with no GET /models -----------------
@@ -3222,5 +3650,37 @@ mod tests {
         assert_eq!(p.base_url, "http://localhost:1234/v1");
         assert_eq!(p.models, vec!["qwen2.5-coder-7b", "llama-3.2-3b"]);
         assert_eq!(p.source, "opr-manifest");
+    }
+
+    #[test]
+    fn pr_841_model_probe_candidates_and_gateway_shapes() {
+        let with_v1 = super::model_probe_candidates("https://gw.example.com/v1");
+        assert_eq!(
+            with_v1,
+            vec![
+                "https://gw.example.com/v1/models",
+                "https://gw.example.com/models",
+                "https://gw.example.com/v1/model/list",
+                "https://gw.example.com/v1/models/list",
+            ]
+        );
+        let root_only = super::model_probe_candidates("https://gw.example.com");
+        assert!(root_only.contains(&"https://gw.example.com/models".to_string()));
+        assert!(root_only.contains(&"https://gw.example.com/v1/models".to_string()));
+        assert!(root_only.contains(&"https://gw.example.com/model/list".to_string()));
+
+        let nested = serde_json::json!({
+            "data": {
+                "models": [
+                    { "name": "gpt-4o" },
+                    { "model_id": "claude-3-7-sonnet" },
+                    { "id": "gpt-4o" }
+                ]
+            }
+        });
+        assert_eq!(
+            super::extract_model_ids(&nested),
+            vec!["gpt-4o", "claude-3-7-sonnet"]
+        );
     }
 }

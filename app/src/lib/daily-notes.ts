@@ -55,6 +55,13 @@ function isoWeek(date: Date): number {
 }
 
 /**
+ * Default daily notes path format (#830): organized by two-level `YYYY/MM/`
+ * folders with zero-padded 2-digit month (`01`–`12`) so directories sort
+ * chronologically without `10` appearing before `02`.
+ */
+export const DEFAULT_DAILY_NOTES_FORMAT = 'YYYY/MM/YYYY-MM-DD.md';
+
+/**
  * Substitute filename tokens. Order matters: `dddd` must run before `ddd` so
  * the longer token isn't shadowed; same for `YYYY`/`YY` etc.
  */
@@ -70,6 +77,16 @@ export function formatDailyFilename(date: Date, format: string): string {
     .replace(/DD/g, dd)
     .replace(/dddd/g, fullDow)
     .replace(/ddd/g, shortDow);
+}
+
+/**
+ * Extract the leaf note stem (no parent folders, no extension) from a formatted
+ * daily path such as `2026/12/2026-12-08.md` → `2026-12-08`, so `{{previous}}`
+ * and `{{next}}` emit clean `[[2026-12-07]]` wikilinks.
+ */
+export function dailyNoteLeafStem(formattedPath: string): string {
+  const leaf = formattedPath.replace(/\\/g, '/').split('/').pop() ?? formattedPath;
+  return leaf.replace(/\.[^.]+$/, '');
 }
 
 /**
@@ -134,4 +151,49 @@ export function defaultDailyTemplate(lang: 'en' | 'zh'): string {
     '## Reflections',
     '',
   ].join('\n');
+}
+
+export interface DailyNoteMove {
+  /** File name directly inside the daily folder, e.g. `2026-12-08.md`. */
+  from: string;
+  /** Target path relative to the daily folder, `/`-separated. */
+  to: string;
+}
+
+/**
+ * #850 — plan the one-time tidy of legacy flat daily notes: any
+ * `YYYY-MM-DD.md` file sitting directly in the daily folder moves into the
+ * folder layout the current format asks for (`YYYY/MM/YYYY-MM-DD.md` →
+ * `2026/12/2026-12-08.md`). Reports nothing when the format is flat on
+ * purpose, and refuses impossible dates so normal notes are left alone.
+ */
+export function planDailyNoteMoves(
+  entries: ReadonlyArray<{ name: string; isDir: boolean }>,
+  format: string,
+): DailyNoteMove[] {
+  const out: DailyNoteMove[] = [];
+  const claimed = new Set<string>();
+  for (const e of entries) {
+    if (e.isDir) continue;
+    const m = /^(\d{4})-(\d{2})-(\d{2})\.md$/i.exec(e.name);
+    if (!m) continue;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const date = new Date(year, month - 1, day);
+    if (
+      date.getFullYear() !== year ||
+      date.getMonth() !== month - 1 ||
+      date.getDate() !== day
+    ) {
+      continue;
+    }
+    const to = formatDailyFilename(date, format).replace(/\\/g, '/');
+    if (!to.includes('/') || to === e.name) continue;
+    const key = to.toLowerCase();
+    if (claimed.has(key)) continue;
+    claimed.add(key);
+    out.push({ from: e.name, to });
+  }
+  return out;
 }

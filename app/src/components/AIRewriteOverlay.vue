@@ -34,8 +34,11 @@ import {
   type AIRewriteAcceptDetail,
 } from '../lib/cm-ai-rewrite';
 import { useI18n } from '../i18n';
+import { useSettingsStore } from '../stores/settings';
+import { stripReasoningBlocks } from '../lib/ai-assistant';
 
 const { t } = useI18n();
+const settingsStore = useSettingsStore();
 
 const props = defineProps<{
   /** Whether AI rewrite is enabled in settings. If false, we silently ignore opens. */
@@ -72,12 +75,11 @@ const streamingError = ref<string | null>(null);
 const requestId = ref<string | null>(null);
 const sentBanner = ref(false);
 
-// #634 — Persist the 15 most-recent custom rewrite prompts with hover-bubble preview.
+// #634 / #643 — Persist the 15 most-recent custom rewrite prompts.
 const PROMPT_HISTORY_KEY = 'solomd.aiRewritePromptHistory';
 const MAX_PROMPT_HISTORY = 15;
 const promptHistory = ref<string[]>(loadPromptHistory());
 const historyOpen = ref(false);
-const hoveredPrompt = ref<string | null>(null);
 
 function loadPromptHistory(): string[] {
   try {
@@ -111,13 +113,11 @@ function recordPromptHistory(prompt: string): void {
 function pickHistoryPrompt(p: string): void {
   customPrompt.value = p;
   historyOpen.value = false;
-  hoveredPrompt.value = null;
 }
 
 function removeHistoryPrompt(p: string): void {
   const next = promptHistory.value.filter((item) => item !== p);
   promptHistory.value = next;
-  if (hoveredPrompt.value === p) hoveredPrompt.value = null;
   try {
     localStorage.setItem(PROMPT_HISTORY_KEY, JSON.stringify(next));
   } catch {
@@ -284,7 +284,6 @@ async function startAction(a: AIAction): Promise<void> {
   if (a.custom) {
     recordPromptHistory(customPrompt.value);
     historyOpen.value = false;
-    hoveredPrompt.value = null;
   }
   action.value = a;
   reset();
@@ -305,15 +304,20 @@ async function startAction(a: AIAction): Promise<void> {
   try {
     const userPrompt = a.custom ? customPrompt.value.trim() : a.user;
     const cfg = providerById(props.provider);
+    const activeProf = settingsStore.aiActiveProfileId
+      ? settingsStore.aiSavedProfiles.find((p) => p.id === settingsStore.aiActiveProfileId) || null
+      : null;
     const payload = {
       provider: props.provider,
-      api_format: cfg?.apiFormat || 'openai',
+      api_format: activeProf?.apiFormat || cfg?.apiFormat || 'openai',
       model: props.model || cfg?.defaultModel || '',
       system: a.system,
       user: userPrompt,
       selection: range.value.selection,
-      base_url: props.baseUrl || cfg?.defaultBaseUrl || null,
+      base_url: props.baseUrl || settingsStore.aiBaseUrls?.[props.provider] || cfg?.defaultBaseUrl || null,
       request_id: newRequestId,
+      key_slot: activeProf?.keySlot || null,
+      thinking_effort: settingsStore.aiThinkingEffort,
     };
     console.log('[ai] invoke ai_rewrite', payload);
     await invoke<string>('ai_rewrite', { request: payload });
@@ -350,7 +354,7 @@ function onAccept(): void {
   const detail: AIRewriteAcceptDetail = {
     from: range.value.from,
     to: range.value.to,
-    replacement: proposed.value,
+    replacement: stripReasoningBlocks(proposed.value) || proposed.value,
   };
   window.dispatchEvent(new CustomEvent(AI_REWRITE_ACCEPT_EVENT, { detail }));
   close();
@@ -451,7 +455,6 @@ onBeforeUnmount(() => {
                 v-if="historyOpen && promptHistory.length > 0"
                 class="ai-overlay__history-menu"
                 role="listbox"
-                @mouseleave="hoveredPrompt = null"
               >
                 <div
                   v-for="(item, idx) in promptHistory"
@@ -459,7 +462,6 @@ onBeforeUnmount(() => {
                   class="ai-overlay__history-item"
                   role="option"
                   :title="item"
-                  @mouseenter="hoveredPrompt = item"
                   @click="pickHistoryPrompt(item)"
                 >
                   <span class="ai-overlay__history-text">{{ item }}</span>
@@ -469,9 +471,6 @@ onBeforeUnmount(() => {
                     aria-label="Remove"
                     @click.stop="removeHistoryPrompt(item)"
                   >×</button>
-                </div>
-                <div v-if="hoveredPrompt" class="ai-overlay__history-bubble">
-                  {{ hoveredPrompt }}
                 </div>
               </div>
             </div>
@@ -730,20 +729,6 @@ onBeforeUnmount(() => {
 }
 .ai-overlay__history-del:hover {
   color: var(--danger, #dc2626);
-}
-.ai-overlay__history-bubble {
-  position: sticky;
-  bottom: 0;
-  margin-top: 4px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--hairline);
-  background: var(--bg-sidebar, var(--bg));
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-  border-radius: 0 0 6px 6px;
 }
 .ai-overlay__diff {
   padding: 12px 14px;

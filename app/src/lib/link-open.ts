@@ -11,6 +11,7 @@
  */
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useFiles } from '../composables/useFiles';
+import { parseWikilinkTarget } from './obsidian-wikilinks';
 
 /**
  * #380 — Convert a `file://...` URI (e.g. `file:///Users/me/doc.md` or
@@ -39,13 +40,17 @@ export function fileUrlToLocalPath(href: string): string | null {
  * click was consumed — the caller's event has been prevented.
  */
 export function openRenderedLink(anchor: Element, e: Event, filePath?: string | null): boolean {
-  // Wikilink (F1, v2.0): intercept and dispatch resolution to App.vue.
+  // Wikilink (F1, v2.0 / #825): intercept and dispatch resolution + optional
+  // `#heading` / `#^blockid` anchor to App.vue.
   if (anchor.classList.contains('md-wikilink')) {
     const target = anchor.getAttribute('data-wikilink-target') || '';
-    if (!target) return false;
+    const heading = anchor.getAttribute('data-wikilink-heading') || undefined;
+    if (!target && !heading) return false;
     e.preventDefault();
     e.stopPropagation();
-    window.dispatchEvent(new CustomEvent('solomd:wiki-open', { detail: { target } }));
+    window.dispatchEvent(
+      new CustomEvent('solomd:wiki-open', { detail: { target, heading } }),
+    );
     return true;
   }
   const href =
@@ -54,8 +59,16 @@ export function openRenderedLink(anchor: Element, e: Event, filePath?: string | 
     anchor.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') ||
     null;
   if (!href) return false;
-  // Allow in-page anchor jumps (#heading)
-  if (href.startsWith('#')) return false;
+  // #667 — In-page anchor jumps (`#heading`) across Live Edit, Source, Split & Preview.
+  if (href.startsWith('#')) {
+    e.preventDefault();
+    e.stopPropagation();
+    const paneId = (anchor.closest('[data-pane-id]') as HTMLElement | null)?.dataset.paneId;
+    window.dispatchEvent(
+      new CustomEvent('solomd:anchor-goto', { detail: { anchor: href.slice(1), paneId } }),
+    );
+    return true;
+  }
   e.preventDefault();
   e.stopPropagation();
   // #380 — `file:///...` local file URI: resolve directly to local path
@@ -169,10 +182,22 @@ export function openMarkdownHref(
 ): boolean {
   if (wikilink) {
     if (!href) return false;
-    window.dispatchEvent(new CustomEvent('solomd:wiki-open', { detail: { target: href } }));
+    const parsed = parseWikilinkTarget(href);
+    if (!parsed.target && !parsed.heading) return false;
+    window.dispatchEvent(
+      new CustomEvent('solomd:wiki-open', {
+        detail: { target: parsed.target, heading: parsed.heading },
+      }),
+    );
     return true;
   }
-  if (!href || href.startsWith('#')) return false;
+  if (!href) return false;
+  if (href.startsWith('#')) {
+    window.dispatchEvent(
+      new CustomEvent('solomd:anchor-goto', { detail: { anchor: href.slice(1) } }),
+    );
+    return true;
+  }
   const fileTarget = fileUrlToLocalPath(href);
   if (fileTarget) {
     useFiles().openLinkedFile(fileTarget, { bypassNewWindow: true }).catch((err) => {

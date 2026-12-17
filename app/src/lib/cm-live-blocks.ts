@@ -25,6 +25,7 @@ import type { DecorationSet, ViewUpdate } from '@codemirror/view';
 import { SearchQuery, getSearchQuery, searchPanelOpen, setSearchQuery } from '@codemirror/search';
 import { syntaxTree } from '@codemirror/language';
 import { isDragging, isDragEndTransaction } from './cm-drag-aware';
+import { openImageOverlay } from './image-overlay';
 import { frozenFieldDuringComposition, isImeSafeFlushTransaction } from './cm-ime-guard';
 import { applySearchMarksIn, clearSearchMarksIn, findPreviewHitsInText } from './preview-search-hits';
 import {
@@ -125,6 +126,18 @@ class FrontmatterWidget extends WidgetType {
     this.editPos = editPos;
   }
 
+  private get heightKey(): string {
+    return `fm:${frontmatterCollapsedSession ? '1' : '0'}:${fastWidgetHash(this.yamlBody)}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    if (remembered > 0) return remembered;
+    if (frontmatterCollapsedSession) return 40;
+    const lines = Math.max(1, this.yamlBody.split('\n').length);
+    return Math.min(400, Math.max(56, lines * 24 + 44));
+  }
+
   eq(other: FrontmatterWidget): boolean {
     return this.yamlBody === other.yamlBody && this.editPos === other.editPos;
   }
@@ -221,10 +234,16 @@ class FrontmatterWidget extends WidgetType {
       frontmatterCollapsedSession = !frontmatterCollapsedSession;
       chevron.textContent = frontmatterCollapsedSession ? '▸' : '▾';
       body.style.display = frontmatterCollapsedSession ? 'none' : '';
+      scheduleMeasure();
     });
 
     card.appendChild(body);
+    observeWidgetHeight(this.heightKey, card);
     return card;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
   }
 
   ignoreEvent(): boolean {
@@ -360,7 +379,7 @@ const mermaidFoldState = StateField.define<ReadonlyMap<number, boolean>>({
           const oldPos = tr.startState.doc.line(oldLine).from;
           const newPos = tr.changes.mapPos(oldPos, 1);
           const newLine = tr.state.doc.lineAt(Math.min(newPos, tr.state.doc.length));
-          if (/^\s*(`{3,}|~{3,})\s*(mermaid|markmap|mm|excalidraw|plantuml|puml)\s*$/i.test(newLine.text)) {
+          if (/^\s*(`{3,}|~{3,})\s*(?:mermaid|markmap|mm|plantuml|puml|excalidraw(?:\b[^\n]*)?)\s*$/i.test(newLine.text)) {
             next.set(newLine.number, val);
           }
         }
@@ -416,12 +435,24 @@ const tableFoldState = StateField.define<ReadonlyMap<number, boolean>>({
 });
 import {
   installSvgImageFallbacks,
-  isLocalSvgPath,
+  isLocalImagePath,
+  loadLocalImageDataUrl,
+  resolveImageFallbackPaths,
+  resolveImageFallbackSrcs,
   resolveImagePath,
   resolveImageSrc,
   rewriteImageUrls,
 } from './image-resolve';
-import { renderMarkdown, extractImageRoot } from './markdown';
+import { renderMarkdown, extractImageRoot, extractOutline, type OutlineItem } from './markdown';
+import {
+  expandNoteEmbedsInMarkdown,
+  isNoteEmbedTarget,
+  loadNoteEmbed,
+  normalizeEmbedPathKey,
+  parseNoteEmbed,
+  type EmbedIndexEntry,
+  type ResolvedNoteEmbed,
+} from './note-embed';
 import { parseTable, type TableModel } from './markdown-table';
 import {
   HEADER_ROW,
@@ -442,7 +473,7 @@ import {
 } from './md-image-url';
 import { plantumlSvgUrl } from './plantuml';
 import { renderMarkmapSvg } from './markmap-render';
-import { renderExcalidrawSvg } from './excalidraw';
+import { extractExcalidrawFenceId, renderExcalidrawSvg } from './excalidraw';
 import { bindMermaidInteractions, peekMermaidSvg, renderMermaidCached } from './mermaid-lazy';
 import { getKatex, onRenderDepsChange, renderDepsVersion } from './render-deps';
 import {
@@ -547,13 +578,77 @@ function isSeparatorRow(line: string, expectedQuoteDepth?: number): boolean {
 // Images report their real height only after they load, and CM6 does not
 // re-measure widget heights on its own — until something else triggers a
 // measure, the height map (gutter numbers, scroll anchoring, click→pos
-// mapping) is off by the full image height. Nudge the relayout plugin once
-// per load burst, and remember natural sizes so re-rendered widgets reserve
-// the right box up front (no layout shift at all on subsequent renders —
-// `.cm-live-block img { max-width:100%; height:auto }` keeps the attribute
-// pair behaving as an aspect-ratio hint, not a fixed size).
+// mapping) is off by the full image height. Nudge a lightweight measure pass
+// (`solomd:cm-measure` -> `view.requestMeasure()`, NEVER a full decoration
+// rebuild) and remember both natural sizes and measured block widget heights
+// so off-screen widgets never collapse to ~20px and snap the viewport back up.
 const imageNaturalSizes = new Map<string, { w: number; h: number }>();
+const widgetHeightMemory = new Map<string, number>();
+const MAX_WIDGET_HEIGHT_ENTRIES = 1000;
+const widgetResizeObservers = new WeakMap<HTMLElement, ResizeObserver>();
 let relayoutTimer: ReturnType<typeof setTimeout> | null = null;
+let measureTimer: ReturnType<typeof setTimeout> | null = null;
+
+function fastWidgetHash(str: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${str.length}:${(h >>> 0).toString(36)}`;
+}
+
+export function getRememberedWidgetHeight(key: string): number {
+  return widgetHeightMemory.get(key) ?? -1;
+}
+
+export function rememberWidgetHeight(key: string, height: number): boolean {
+  if (!Number.isFinite(height) || height <= 0) return false;
+  const rounded = Math.round(height);
+  const prev = widgetHeightMemory.get(key);
+  if (prev === rounded) return false;
+  if (widgetHeightMemory.size >= MAX_WIDGET_HEIGHT_ENTRIES && !widgetHeightMemory.has(key)) {
+    const oldest = widgetHeightMemory.keys().next().value;
+    if (oldest !== undefined) widgetHeightMemory.delete(oldest);
+  }
+  widgetHeightMemory.set(key, rounded);
+  return true;
+}
+
+function observeWidgetHeight(key: string, el: HTMLElement): void {
+  const record = (nudgeMeasure: boolean) => {
+    if (!el.isConnected) return;
+    const h = el.getBoundingClientRect().height || el.offsetHeight;
+    if (!Number.isFinite(h) || h <= 0) return;
+    const prev = widgetHeightMemory.get(key);
+    const rounded = Math.round(h);
+    rememberWidgetHeight(key, rounded);
+    if (nudgeMeasure && prev !== undefined && Math.abs(rounded - prev) >= 2) {
+      scheduleMeasure();
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => record(false));
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    let first = true;
+    const ro = new ResizeObserver(() => {
+      const nudge = !first;
+      first = false;
+      record(nudge);
+    });
+    ro.observe(el);
+    widgetResizeObservers.set(el, ro);
+  }
+}
+
+function unobserveWidgetHeight(el: HTMLElement): void {
+  const ro = widgetResizeObservers.get(el);
+  if (ro) {
+    ro.disconnect();
+    widgetResizeObservers.delete(el);
+  }
+}
 
 // KaTeX / highlight.js finished loading: rebuild, so widgets rendered without
 // them (see the `deps` field on each) remount with the real output.
@@ -576,9 +671,23 @@ function scheduleRelayout(): void {
   }, 50);
 }
 
+// Lightweight height-only re-measure: asks CodeMirror to re-read DOM heights
+// via `view.requestMeasure()` without rebuilding decorations or remounting
+// widgets (preventing scroll-jump + flicker feedback loops on long notes).
+function scheduleMeasure(): void {
+  if (measureTimer) return;
+  measureTimer = setTimeout(() => {
+    measureTimer = null;
+    try {
+      window.dispatchEvent(new CustomEvent('solomd:cm-measure'));
+    } catch {}
+  }, 32);
+}
+
 function trackImageHeights(root: HTMLElement): void {
   for (const img of Array.from(root.querySelectorAll('img'))) {
     const cached = imageNaturalSizes.get(img.src);
+    let appliedCachedSize = false;
     if (
       cached &&
       !img.hasAttribute('width') &&
@@ -588,22 +697,35 @@ function trackImageHeights(root: HTMLElement): void {
     ) {
       img.width = cached.w;
       img.height = cached.h;
+      appliedCachedSize = true;
     }
-    const done = () => {
+    const done = (fromCacheHit = false) => {
+      const prev = imageNaturalSizes.get(img.src);
       if (img.naturalWidth && img.naturalHeight) {
         imageNaturalSizes.set(img.src, { w: img.naturalWidth, h: img.naturalHeight });
       }
-      scheduleRelayout();
+      // If we already reserved the exact aspect ratio synchronously during
+      // `toDOM()` and the cached image matches it, CM6's initial measure
+      // already has the real box height — skip redundant measure passes.
+      if (
+        fromCacheHit &&
+        appliedCachedSize &&
+        prev &&
+        prev.w === img.naturalWidth &&
+        prev.h === img.naturalHeight
+      ) {
+        return;
+      }
+      scheduleMeasure();
     };
     if (img.complete) {
-      // Cache hit: `complete` is already true here, but the box gets its real
-      // height only after the (async) decode + this widget entering layout —
-      // both past CM's initial measure. Still needs a relayout pass.
-      done();
+      // Cache hit: `complete` is already true here, but if natural dimensions
+      // were not pre-applied, schedule a single lightweight measure pass.
+      done(true);
       continue;
     }
-    img.addEventListener('load', done, { once: true });
-    img.addEventListener('error', done, { once: true });
+    img.addEventListener('load', () => done(false), { once: true });
+    img.addEventListener('error', () => done(false), { once: true });
   }
 }
 
@@ -616,6 +738,8 @@ class ImageWidget extends WidgetType {
   private readonly cleanAlt: string;
   private readonly width: string | null;
   private readonly height: string | null;
+  private readonly fallbackSrcs: string[];
+  private readonly fallbackLocalPaths: string[];
 
   // Plain field assignments, not TS parameter properties: node --test strips
   // types only and rejects parameter-property syntax, and the regression
@@ -628,6 +752,8 @@ class ImageWidget extends WidgetType {
     inline: boolean = false,
     explicitWidth: string | null = null,
     explicitHeight: string | null = null,
+    fallbackSrcs: string[] = [],
+    fallbackLocalPaths: string[] = [],
   ) {
     super();
     this.src = src;
@@ -639,6 +765,30 @@ class ImageWidget extends WidgetType {
     this.cleanAlt = parsed.alt;
     this.width = explicitWidth || parsed.width;
     this.height = explicitHeight || parsed.height;
+    this.fallbackSrcs = fallbackSrcs;
+    this.fallbackLocalPaths = fallbackLocalPaths;
+  }
+
+  private get heightKey(): string {
+    return `img:${this.src}:${this.width ?? ''}:${this.height ?? ''}`;
+  }
+
+  get estimatedHeight(): number {
+    if (this.inline) return -1;
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    if (remembered > 0) return remembered;
+    if (this.height) {
+      const m = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(this.height.trim());
+      if (m) {
+        const px = Math.round(Number(m[1]));
+        if (px > 0) return px;
+      }
+    }
+    const cached = imageNaturalSizes.get(this.src);
+    if (cached && cached.w > 0 && cached.h > 0) {
+      return Math.max(24, Math.round(cached.h * Math.min(1, 760 / cached.w)));
+    }
+    return -1;
   }
 
   eq(other: ImageWidget): boolean {
@@ -649,7 +799,11 @@ class ImageWidget extends WidgetType {
       other.lineNumber === this.lineNumber &&
       other.inline === this.inline &&
       other.width === this.width &&
-      other.height === this.height
+      other.height === this.height &&
+      other.fallbackSrcs.length === this.fallbackSrcs.length &&
+      other.fallbackSrcs.every((u, idx) => u === this.fallbackSrcs[idx]) &&
+      other.fallbackLocalPaths.length === this.fallbackLocalPaths.length &&
+      other.fallbackLocalPaths.every((p, idx) => p === this.fallbackLocalPaths[idx])
     );
   }
 
@@ -668,19 +822,62 @@ class ImageWidget extends WidgetType {
     if (this.height) img.style.height = this.height;
     if (this.lineNumber > 0) img.dataset.solomdLine = String(this.lineNumber);
     if (this.localPath) img.dataset.solomdLocalSrc = this.localPath;
-    img.src = this.src;
-    img.onerror = () => {
-      // Image failed to load — fall back to a small "broken image" caption
-      // rather than a giant empty box. The source text is one cursor-move
-      // away regardless.
-      if (this.localPath) return;
+    if (this.fallbackLocalPaths.length > 0) {
+      img.dataset.solomdFallbackPaths = JSON.stringify(this.fallbackLocalPaths);
+    }
+    let fallbackIdx = 0;
+    let ipcAttempted = false;
+    const showBrokenCaption = () => {
       wrap.classList.add('cm-live-block--broken');
       wrap.textContent = `🖼 ${this.cleanAlt || this.src}`;
     };
+    const handleImageError = () => {
+      // #768 — Try Obsidian vault-root-relative / note-dir fallback URLs first.
+      while (fallbackIdx < this.fallbackSrcs.length) {
+        const nextUrl = this.fallbackSrcs[fallbackIdx++];
+        if (nextUrl && img.src !== nextUrl) {
+          img.src = nextUrl;
+          return;
+        }
+      }
+      // #814 — If `asset://` / `http://asset.localhost` failed (e.g. Windows proxy/VPN
+      // intercepting asset.localhost, UNC path, or SVG/SAF), read via Tauri IPC once.
+      const localCandidates = [this.localPath, ...this.fallbackLocalPaths].filter(
+        (p): p is string => Boolean(p),
+      );
+      if (!ipcAttempted && localCandidates.length > 0 && !img.src.startsWith('data:image/')) {
+        ipcAttempted = true;
+        void loadLocalImageDataUrl(localCandidates).then((dataUrl) => {
+          if (dataUrl) {
+            img.src = dataUrl;
+          } else {
+            showBrokenCaption();
+          }
+        });
+        return;
+      }
+      showBrokenCaption();
+    };
+    // #814 — Bind `onerror` BEFORE assigning `img.src` so synchronous/cached load
+    // failures in WebView2 never miss the fallback chain.
+    img.onerror = handleImageError;
+    img.src = this.src;
     wrap.appendChild(img);
-    installSvgImageFallbacks(wrap);
+    // For SAF paths, immediately hydrate from cache/IPC instead of waiting for asset:// error.
+    if (this.localPath?.startsWith('saf:')) {
+      installSvgImageFallbacks(wrap);
+    } else if (img.complete && img.naturalWidth === 0) {
+      handleImageError();
+    }
     trackImageHeights(wrap);
+    if (!this.inline) {
+      observeWidgetHeight(this.heightKey, wrap);
+    }
     return wrap;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
   }
 
   ignoreEvent(event: Event): boolean {
@@ -846,6 +1043,7 @@ export type DomTableBeginState = 'editing' | 'started' | false;
 export interface DomTableEditorHandle {
   begin: (ev: MouseEvent, cell: HTMLTableCellElement) => DomTableBeginState;
   focusCell: (row: number, col: number, caret?: 'start' | 'end') => boolean;
+  destroy: () => void;
 }
 
 function isCaretAtCellBoundary(cell: HTMLElement, boundary: 'start' | 'end'): boolean {
@@ -912,6 +1110,15 @@ export function bindDomTableCellEditor(
   let active: { cell: HTMLTableCellElement; row: number; col: number; html: string } | null = null;
   let written = false;
   let suppressCommit = false;
+  const listenerCleanups: Array<() => void> = [];
+  const onWrap = <K extends keyof HTMLElementEventMap>(
+    type: K,
+    listener: (ev: HTMLElementEventMap[K]) => void,
+    capture?: boolean,
+  ) => {
+    wrap.addEventListener(type, listener as EventListener, capture);
+    listenerCleanups.push(() => wrap.removeEventListener(type, listener as EventListener, capture));
+  };
 
   const model = () => parseTable(adapter.source) ?? null;
 
@@ -977,6 +1184,14 @@ export function bindDomTableCellEditor(
     sel?.addRange(range);
   };
 
+  const renderCellInlineHtml = (rawText: string): string => {
+    const trimmed = rawText.trim();
+    if (!trimmed) return '';
+    const html = renderMarkdown(trimmed).trim();
+    const singlePara = html.match(/^<p>([\s\S]*)<\/p>$/);
+    return singlePara ? singlePara[1] : html;
+  };
+
   const leave = (): { row: number; col: number; text: string } | null => {
     const a = active;
     if (!a) return null;
@@ -987,7 +1202,14 @@ export function bindDomTableCellEditor(
     a.cell.removeAttribute('spellcheck');
     a.cell.removeAttribute('tabindex');
     if (!written) {
-      a.cell.innerHTML = a.html;
+      // Discussion #627 — If this cell's snapshot was captured before KaTeX
+      // finished async loading (`math-pending`), re-render it now that KaTeX
+      // is ready instead of restoring stale unrendered `$...$` source.
+      if (a.html.includes('math-pending') && getKatex()) {
+        a.cell.innerHTML = renderCellInlineHtml(text);
+      } else {
+        a.cell.innerHTML = a.html;
+      }
     }
     syncSession();
     return { row: a.row, col: a.col, text };
@@ -1014,7 +1236,7 @@ export function bindDomTableCellEditor(
       return true;
     }
     const markdown = applyCellEdit(adapter.source, done.row, done.col, done.text);
-    if (!markdown) return false;
+    if (!markdown || markdown === adapter.source) return false;
     written = true;
     if (focus) {
       pendingCellFocus = { from: adapter.from, row: focus.row, col: focus.col, at: Date.now() };
@@ -1025,6 +1247,9 @@ export function bindDomTableCellEditor(
 
   const start = (cell: HTMLTableCellElement): boolean => {
     if (adapter.isReadOnly()) return false;
+    // Discussion #627 — Never re-enter an already-editing cell (prevents
+    // capturing raw editing text as `active.html` if a duplicate event fires).
+    if (cell.classList?.contains?.('cm-live-table__cell--editing')) return false;
     const m = model();
     if (!m) return false;
     const row = Number(cell.dataset.row ?? HEADER_ROW);
@@ -1032,6 +1257,7 @@ export function bindDomTableCellEditor(
     if (col < 0 || col >= m.header.length) return false;
     if (row !== HEADER_ROW && (row < 0 || row >= m.rows.length)) return false;
     clearSearchMarksIn(cell);
+    lastAnchor = { row, col };
     active = { cell, row, col, html: cell.innerHTML };
     cell.textContent = cellText(m, row, col);
     cell.classList.add('cm-live-table__cell--editing');
@@ -1049,7 +1275,7 @@ export function bindDomTableCellEditor(
     } catch {
       // Fallback for non-standard scrollIntoView implementations.
     }
-    const scroller = wrap.closest?.('.plain-live-host, .cm-scroller') as HTMLElement | null;
+    const scroller = wrap.closest?.('.plain-block-editor, .plain-live-host, .cm-scroller') as HTMLElement | null;
     if (!scroller || typeof cell.getBoundingClientRect !== 'function' || typeof scroller.getBoundingClientRect !== 'function') {
       return;
     }
@@ -1075,11 +1301,60 @@ export function bindDomTableCellEditor(
   };
 
   let cleanupFirstPressDrag: (() => void) | null = null;
+  let cellRange: { r1: number; c1: number; r2: number; c2: number } | null = null;
+  let lastAnchor: { row: number; col: number } | null = null;
+
+  const clearCellRange = () => {
+    if (!cellRange) return;
+    cellRange = null;
+    for (const el of Array.from(wrap.querySelectorAll('.cm-live-table__cell--selected'))) {
+      el.classList.remove('cm-live-table__cell--selected');
+    }
+  };
+
+  const applyCellRangeHighlight = () => {
+    for (const el of Array.from(wrap.querySelectorAll<HTMLTableCellElement>('th[data-row], td[data-row]'))) {
+      if (!cellRange) {
+        el.classList.remove('cm-live-table__cell--selected');
+        continue;
+      }
+      const r = Number(el.dataset.row ?? HEADER_ROW);
+      const c = Number(el.dataset.col ?? el.cellIndex);
+      const rMin = Math.min(cellRange.r1, cellRange.r2);
+      const rMax = Math.max(cellRange.r1, cellRange.r2);
+      const cMin = Math.min(cellRange.c1, cellRange.c2);
+      const cMax = Math.max(cellRange.c1, cellRange.c2);
+      const inRange = r >= rMin && r <= rMax && c >= cMin && c <= cMax;
+      el.classList.toggle('cm-live-table__cell--selected', inRange);
+    }
+  };
+
+  const focusWrapForRange = () => {
+    if (!wrap.hasAttribute('tabindex')) wrap.setAttribute('tabindex', '-1');
+    wrap.focus({ preventScroll: true });
+  };
 
   const begin = (ev: MouseEvent, cell: HTMLTableCellElement): DomTableBeginState => {
     if (adapter.isReadOnly()) return false;
     const row = Number(cell.dataset.row ?? HEADER_ROW);
     const col = Number(cell.dataset.col ?? cell.cellIndex);
+
+    // Shift+Click extends a rectangular multi-cell / multi-row selection from the anchor cell.
+    if (ev.shiftKey && lastAnchor && (lastAnchor.row !== row || lastAnchor.col !== col)) {
+      cleanupFirstPressDrag?.();
+      cleanupFirstPressDrag = null;
+      if (active) commit(null);
+      if (written) return 'started';
+      window.getSelection?.()?.removeAllRanges();
+      cellRange = { r1: lastAnchor.row, c1: lastAnchor.col, r2: row, c2: col };
+      applyCellRangeHighlight();
+      focusWrapForRange();
+      return 'started';
+    }
+
+    clearCellRange();
+    lastAnchor = { row, col };
+
     if (active && active.cell === cell) {
       // Already editing this cell: do NOT preventDefault on mousedown so the
       // browser natively repositions the caret at the clicked glyph, selects
@@ -1101,18 +1376,15 @@ export function bindDomTableCellEditor(
       caretToEdge(cell, 'end');
     }
 
-    // Also support click-and-drag text selection right on the very first press
-    // that enters the cell (where mousedown had to replace rendered HTML with
-    // plain text and preventDefault).
+    // Support BOTH intra-cell text drag selection AND cross-cell / row rectangular
+    // drag selection right on the first press.
     if (
-      sel &&
-      sel.rangeCount > 0 &&
       typeof window !== 'undefined' &&
       typeof window.addEventListener === 'function'
     ) {
-      const initRange = sel.getRangeAt(0);
-      const anchorNode = initRange.startContainer;
-      const anchorOffset = initRange.startOffset;
+      const initRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+      const anchorNode = initRange?.startContainer ?? null;
+      const anchorOffset = initRange?.startOffset ?? 0;
       const startX = ev.clientX;
       const startY = ev.clientY;
       let dragging = false;
@@ -1123,7 +1395,7 @@ export function bindDomTableCellEditor(
         if (cleanupFirstPressDrag === stopDrag) cleanupFirstPressDrag = null;
       };
       const onMove = (moveEv: MouseEvent) => {
-        if (!active || active.cell !== cell || !cell.isConnected) {
+        if (!wrap.isConnected) {
           stopDrag();
           return;
         }
@@ -1135,9 +1407,35 @@ export function bindDomTableCellEditor(
           return;
         }
         dragging = true;
-        const headRange = caretRangeAt(moveEv.clientX, moveEv.clientY);
-        if (headRange && cell.contains(headRange.startContainer) && typeof sel.setBaseAndExtent === 'function') {
-          sel.setBaseAndExtent(anchorNode, anchorOffset, headRange.startContainer, headRange.startOffset);
+        const hitEl =
+          typeof document.elementFromPoint === 'function'
+            ? (document.elementFromPoint(moveEv.clientX, moveEv.clientY)?.closest?.('th, td') as HTMLTableCellElement | null)
+            : null;
+        if (hitEl && wrap.contains(hitEl)) {
+          const hitRow = Number(hitEl.dataset.row ?? HEADER_ROW);
+          const hitCol = Number(hitEl.dataset.col ?? hitEl.cellIndex);
+          if (hitRow !== row || hitCol !== col || cellRange !== null) {
+            if (active) {
+              leave();
+              sel?.removeAllRanges();
+              focusWrapForRange();
+            }
+            cellRange = { r1: row, c1: col, r2: hitRow, c2: hitCol };
+            applyCellRangeHighlight();
+            return;
+          }
+        }
+        if (
+          active &&
+          active.cell === cell &&
+          cell.isConnected &&
+          sel &&
+          anchorNode
+        ) {
+          const headRange = caretRangeAt(moveEv.clientX, moveEv.clientY);
+          if (headRange && cell.contains(headRange.startContainer) && typeof sel.setBaseAndExtent === 'function') {
+            sel.setBaseAndExtent(anchorNode, anchorOffset, headRange.startContainer, headRange.startOffset);
+          }
         }
       };
       cleanupFirstPressDrag = stopDrag;
@@ -1149,9 +1447,79 @@ export function bindDomTableCellEditor(
     return 'started';
   };
 
-  wrap.addEventListener(
+  onWrap(
     'keydown',
     (ev: KeyboardEvent) => {
+      // Multi-cell / row selection keyboard shortcuts (Copy / Clear / Select All / Escape)
+      if (!active && cellRange) {
+        const isMod = ev.metaKey || ev.ctrlKey;
+        const rMin = Math.min(cellRange.r1, cellRange.r2);
+        const rMax = Math.max(cellRange.r1, cellRange.r2);
+        const cMin = Math.min(cellRange.c1, cellRange.c2);
+        const cMax = Math.max(cellRange.c1, cellRange.c2);
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          clearCellRange();
+          return;
+        }
+        if (isMod && !ev.altKey && ev.key.toLowerCase() === 'a') {
+          const m = model();
+          if (m) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            cellRange = {
+              r1: HEADER_ROW,
+              c1: 0,
+              r2: m.rows.length > 0 ? m.rows.length - 1 : HEADER_ROW,
+              c2: Math.max(0, m.header.length - 1),
+            };
+            applyCellRangeHighlight();
+          }
+          return;
+        }
+        if (isMod && !ev.altKey && ev.key.toLowerCase() === 'c') {
+          const m = model();
+          if (m) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const lines: string[] = [];
+            for (let r = rMin; r <= rMax; r++) {
+              const vals: string[] = [];
+              for (let c = cMin; c <= cMax; c++) {
+                vals.push(cellText(m, r, c));
+              }
+              lines.push(vals.join('\t'));
+            }
+            const tsv = lines.join('\n');
+            void navigator.clipboard?.writeText?.(tsv).catch(() => {});
+          }
+          return;
+        }
+        if (ev.key === 'Backspace' || ev.key === 'Delete') {
+          const m = model();
+          if (m && !adapter.isReadOnly()) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            let nextMd: string | null = adapter.source;
+            for (let r = rMin; r <= rMax; r++) {
+              for (let c = cMin; c <= cMax; c++) {
+                if (!nextMd) break;
+                nextMd = applyCellEdit(nextMd, r, c, '') ?? nextMd;
+              }
+            }
+            clearCellRange();
+            if (nextMd && nextMd !== adapter.source) {
+              written = true;
+              adapter.commitMarkdown(nextMd, null);
+            }
+          }
+          return;
+        }
+        // Keep unhandled keys from leaking to CodeMirror while a table range is selected.
+        ev.stopPropagation();
+        return;
+      }
       if (!active) return;
       const here = { row: active.row, col: active.col };
       const isMod = ev.metaKey || ev.ctrlKey;
@@ -1287,17 +1655,36 @@ export function bindDomTableCellEditor(
   );
 
   // #616 — Prevent regular caret/selection/typing keys (ArrowLeft, ArrowRight,
-  // Shift+Arrow*, Home/End, Backspace, Vim keys) from bubbling out of the
-  // active contenteditable cell into CodeMirror / Vim / window handlers.
-  wrap.addEventListener('keydown', (ev: KeyboardEvent) => {
+  // Shift+Arrow*, Home/End, Backspace, Vim keys) and input/IME events from
+  // bubbling out of the active contenteditable cell into CodeMirror / Vim /
+  // window handlers (without this, typing English characters in a table cell
+  // bubbles `beforeinput`/`input` to `.cm-content` and replaces the cell on
+  // every keystroke so only 1 character appears).
+  onWrap('keydown', (ev: KeyboardEvent) => {
     if (active) ev.stopPropagation();
   });
+  for (const evName of [
+    'beforeinput',
+    'input',
+    'keypress',
+    'keyup',
+    'compositionstart',
+    'compositionupdate',
+    'compositionend',
+    'paste',
+    'cut',
+  ] as const) {
+    onWrap(evName, (ev: Event) => {
+      if (active) ev.stopPropagation();
+    });
+  }
 
-  wrap.addEventListener('focusout', (ev: FocusEvent) => {
-    if (!active) return;
-    if (ev.target !== active.cell) return;
+  onWrap('focusout', (ev: FocusEvent) => {
     const next = ev.relatedTarget as Node | null;
     if (next && wrap.contains(next)) return;
+    if (cellRange) clearCellRange();
+    if (!active) return;
+    if (ev.target !== active.cell) return;
     commit(null);
   });
 
@@ -1322,7 +1709,18 @@ export function bindDomTableCellEditor(
     }
   }
 
-  return { begin, focusCell };
+  const destroy = () => {
+    suppressCommit = true;
+    cleanupFirstPressDrag?.();
+    cleanupFirstPressDrag = null;
+    clearCellRange();
+    leave();
+    for (const off of listenerCleanups.splice(0)) {
+      off();
+    }
+  };
+
+  return { begin, focusCell, destroy };
 }
 
 function syncTableWidgetSearchMarks(wrap: HTMLElement, state: EditorState): HTMLElement | null {
@@ -1415,6 +1813,17 @@ class TableWidget extends WidgetType {
     this.hideSourceBtn = hideSourceBtn;
   }
 
+  private get heightKey(): string {
+    return `tbl:${fastWidgetHash(this.source)}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    if (remembered > 0) return remembered;
+    const rows = Math.max(1, this.source.split('\n').filter((l) => l.trim() !== '').length - 1);
+    return Math.min(800, Math.max(72, rows * 34 + 32));
+  }
+
   eq(other: TableWidget): boolean {
     return (
       other.source === this.source &&
@@ -1431,6 +1840,11 @@ class TableWidget extends WidgetType {
   toDOM(view?: EditorView): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = 'cm-live-block cm-live-block--table';
+    // Isolate the table widget from CodeMirror's `.cm-content[contenteditable="true"]`
+    // editing host so an active `td[contenteditable="true"]` cell becomes its own
+    // independent editing host (otherwise Chromium/WebKit routes `beforeinput`/`input`
+    // for ASCII typing to `.cm-content`, overwriting the cell to 1 character!).
+    wrap.contentEditable = 'false';
     // Visually align list-indented tables (e.g. pasted after Shift+Enter soft
     // break) under the enclosing list item's body column, matching cm-live-render.
     const indentCols = tableIndentCols(this.source);
@@ -1451,7 +1865,7 @@ class TableWidget extends WidgetType {
     // inside a list item is rendered as a <table> rather than an indented
     // <pre><code> block when sliced out of its parent list context.
     const rawHtml = renderMarkdown(dedentTableSource(this.source));
-    wrap.innerHTML = rewriteImageUrls(rawHtml, this.imageRoot, this.filePath);
+    wrap.innerHTML = rewriteImageUrls(rawHtml, this.imageRoot, this.filePath, { useRemoteCache: true });
     installSvgImageFallbacks(wrap);
     trackImageHeights(wrap);
     const cellEditor = this.createCellEditor(wrap, view);
@@ -1574,8 +1988,13 @@ class TableWidget extends WidgetType {
         syncTableWidgetSearchMarks(wrap, view.state);
       }
 
+      observeWidgetHeight(this.heightKey, wrap);
       return wrap;
     }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
+  }
 
   /**
    * #500 — edit a table cell where it is, instead of falling back to the source.
@@ -1630,6 +2049,29 @@ class TableWidget extends WidgetType {
     if (event.type === 'selectionchange') return true;
     const target = event.target as Element | null;
     if (target?.closest?.('a')) return false;
+    // When any table cell is actively being edited, ignore all typing/input/IME
+    // events so CodeMirror never intercepts keystrokes intended for the cell.
+    if (
+      activeTableCellSession &&
+      (event.type === 'beforeinput' ||
+        event.type === 'input' ||
+        event.type === 'keydown' ||
+        event.type === 'keypress' ||
+        event.type === 'keyup' ||
+        event.type === 'compositionstart' ||
+        event.type === 'compositionupdate' ||
+        event.type === 'compositionend' ||
+        event.type === 'paste' ||
+        event.type === 'cut')
+    ) {
+      return true;
+    }
+    if (
+      target?.classList?.contains?.('cm-live-block--table') &&
+      target.querySelector('.cm-live-table__cell--selected')
+    ) {
+      return true;
+    }
     return !!target?.closest?.('th, td, tr');
   }
 
@@ -1675,6 +2117,14 @@ class HtmlBlockWidget extends WidgetType {
     this.lineNumber = lineNumber;
   }
 
+  private get heightKey(): string {
+    return `html:${fastWidgetHash(this.source)}`;
+  }
+
+  get estimatedHeight(): number {
+    return getRememberedWidgetHeight(this.heightKey);
+  }
+
   eq(other: HtmlBlockWidget): boolean {
     return (
       other.source === this.source &&
@@ -1692,6 +2142,7 @@ class HtmlBlockWidget extends WidgetType {
       renderMarkdown(this.source),
       this.imageRoot,
       this.filePath,
+      { useRemoteCache: true },
     );
     if (this.lineNumber > 0) {
       for (const img of Array.from(wrap.querySelectorAll('img'))) {
@@ -1701,7 +2152,12 @@ class HtmlBlockWidget extends WidgetType {
     installSvgImageFallbacks(wrap);
     trackImageHeights(wrap);
     this.bindDetailsToggles(wrap);
+    observeWidgetHeight(this.heightKey, wrap);
     return wrap;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
   }
 
   /**
@@ -1724,7 +2180,7 @@ class HtmlBlockWidget extends WidgetType {
         // one toggle happens per click whatever else handles the event.
         event.preventDefault();
         details.open = !details.open;
-        scheduleRelayout();
+        scheduleMeasure();
       });
     }
   }
@@ -1735,6 +2191,310 @@ class HtmlBlockWidget extends WidgetType {
     // Summary presses belong to the disclosure (see bindDetailsToggles); every
     // other press in the block keeps revealing the source, as before.
     return event.target instanceof Element && event.target.closest('summary') !== null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #836 — Live Edit `[TOC]` Table of Contents block widget.
+// Collapses standalone `[TOC]` lines into a clickable outline card while the
+// caret is outside; moving the caret onto the `[TOC]` line reveals raw `[TOC]`.
+// ---------------------------------------------------------------------------
+class TocBlockWidget extends WidgetType {
+  private readonly items: readonly OutlineItem[];
+  private readonly signature: string;
+
+  constructor(items: readonly OutlineItem[]) {
+    super();
+    this.items = items;
+    this.signature = items.map((h) => `${h.level}:${h.line}:${h.text}`).join('\n');
+  }
+
+  private get heightKey(): string {
+    return `toc:${fastWidgetHash(this.signature || 'empty')}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    if (remembered > 0) return remembered;
+    return Math.min(420, Math.max(56, this.items.length * 24 + 42));
+  }
+
+  eq(other: TocBlockWidget): boolean {
+    return other.signature === this.signature;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-live-block cm-live-block--toc';
+    wrap.contentEditable = 'false';
+
+    const header = document.createElement('div');
+    header.className = 'cm-live-toc__header';
+    header.textContent = 'TOC';
+    wrap.appendChild(header);
+
+    if (this.items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cm-live-toc__empty';
+      empty.textContent = '(No headings)';
+      wrap.appendChild(empty);
+      observeWidgetHeight(this.heightKey, wrap);
+      return wrap;
+    }
+
+    const minLevel = this.items.reduce((m, h) => Math.min(m, h.level), 6);
+    const list = document.createElement('ul');
+    list.className = 'cm-live-toc__list';
+
+    for (const item of this.items) {
+      const li = document.createElement('li');
+      li.className = 'cm-live-toc__item';
+      li.style.paddingLeft = `${Math.max(0, item.level - minLevel) * 14}px`;
+
+      const link = document.createElement('a');
+      link.className = 'cm-live-toc__link';
+      link.href = `#${item.slug}`;
+      link.textContent = item.text;
+      link.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      link.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const targetLine = Math.max(1, Math.min(item.line, view.state.doc.lines));
+        const pos = view.state.doc.line(targetLine).from;
+        view.dispatch({
+          selection: { anchor: pos },
+          // #861 — put the heading near the top instead of the window bottom.
+          effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 8 }),
+        });
+        view.focus();
+      });
+
+      li.appendChild(link);
+      list.appendChild(li);
+    }
+
+    wrap.appendChild(list);
+    observeWidgetHeight(this.heightKey, wrap);
+    return wrap;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
+  }
+
+  ignoreEvent(event: Event): boolean {
+    if (event.type === 'contextmenu') return true;
+    if (event instanceof MouseEvent && event.button === 2) return true;
+    return event.target instanceof Element && event.target.closest('a.cm-live-toc__link') !== null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #837 — Live Edit Obsidian note & block embed widget (`![[Note]]`,
+// `![[Note#^id]]`, `![[Note#Heading]]`, `![[E:/.../Note.md]]`).
+// ---------------------------------------------------------------------------
+interface CachedEmbedRender {
+  status: ResolvedNoteEmbed['status'];
+  html: string;
+  resolvedPath: string | null;
+  display: string;
+  ts: number;
+}
+
+const NOTE_EMBED_CACHE_TTL_MS = 2500;
+const noteEmbedRenderCache = new Map<string, CachedEmbedRender>();
+
+async function readWorkspaceEmbedEntries(): Promise<readonly EmbedIndexEntry[]> {
+  try {
+    const mod = await import('../stores/workspaceIndex');
+    const store = mod.useWorkspaceIndexStore();
+    return store.entries as readonly EmbedIndexEntry[];
+  } catch {
+    return [];
+  }
+}
+
+function formatEmbedNotice(status: ResolvedNoteEmbed['status'], display: string): string {
+  if (status === 'cycle') return `检测到循环嵌入：${display}`;
+  if (status === 'section-missing') return `未找到嵌入的章节或块：${display}`;
+  return `未找到嵌入笔记：${display}`;
+}
+
+class NoteEmbedWidget extends WidgetType {
+  private readonly deps = renderDepsVersion();
+  private readonly raw: string;
+  private readonly filePath?: string;
+
+  constructor(raw: string, filePath?: string) {
+    super();
+    this.raw = raw.trim();
+    this.filePath = filePath;
+  }
+
+  private get cacheKey(): string {
+    return `${this.raw}|${this.filePath ?? ''}|${this.deps}`;
+  }
+
+  private get heightKey(): string {
+    return `embed:${fastWidgetHash(this.cacheKey)}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    return remembered > 0 ? remembered : 96;
+  }
+
+  eq(other: NoteEmbedWidget): boolean {
+    return (
+      other.raw === this.raw &&
+      other.filePath === this.filePath &&
+      other.deps === this.deps
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const parsed = parseNoteEmbed(this.raw);
+    const display = parsed?.display || this.raw;
+
+    const card = document.createElement('div');
+    card.className = 'cm-live-block cm-live-block--note-embed md-note-embed-card';
+    card.contentEditable = 'false';
+
+    const header = document.createElement('div');
+    header.className = 'md-note-embed-card__header';
+
+    const titleLink = document.createElement('a');
+    titleLink.className = 'md-note-embed-card__title md-wikilink';
+    titleLink.href = '#';
+    titleLink.textContent = display;
+    if (parsed?.target) titleLink.dataset.wikilinkTarget = parsed.target;
+    if (parsed?.heading) titleLink.dataset.wikilinkHeading = parsed.heading;
+    titleLink.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    titleLink.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (parsed) {
+        window.dispatchEvent(
+          new CustomEvent('solomd:wiki-open', {
+            detail: { target: parsed.target, heading: parsed.heading },
+          }),
+        );
+      }
+    });
+    header.appendChild(titleLink);
+    card.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'md-note-embed-card__body';
+    card.appendChild(body);
+
+    let resolvedSourcePath: string | null = this.filePath ?? null;
+
+    const applyResult = (res: CachedEmbedRender) => {
+      resolvedSourcePath = res.resolvedPath ?? this.filePath ?? null;
+      card.classList.toggle('md-note-embed-card--missing', res.status !== 'ok');
+      if (res.status === 'ok') {
+        body.innerHTML = res.html || '<div class="md-note-embed-card__notice">（空内容）</div>';
+        installSvgImageFallbacks(body);
+        trackImageHeights(body);
+      } else {
+        body.innerHTML = '';
+        const notice = document.createElement('div');
+        notice.className = 'md-note-embed-card__notice';
+        notice.textContent = formatEmbedNotice(res.status, res.display);
+        body.appendChild(notice);
+      }
+      scheduleMeasure();
+    };
+
+    body.addEventListener('mousedown', (e) => {
+      if (e.target instanceof Element && e.target.closest('a')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+    body.addEventListener('click', (e) => {
+      const anchor = e.target instanceof Element ? e.target.closest('a') : null;
+      if (anchor instanceof HTMLAnchorElement) {
+        openRenderedLink(anchor, e, resolvedSourcePath ?? undefined);
+      }
+    });
+
+    const isSameFile = Boolean(parsed && !parsed.target);
+    const cached = !isSameFile ? noteEmbedRenderCache.get(this.cacheKey) : undefined;
+    if (cached && Date.now() - cached.ts < NOTE_EMBED_CACHE_TTL_MS) {
+      applyResult(cached);
+    } else {
+      const loading = document.createElement('div');
+      loading.className = 'md-note-embed-card__notice';
+      loading.textContent = '正在加载嵌入内容…';
+      body.appendChild(loading);
+
+      const currentDocContent = isSameFile ? view.state.doc.toString() : undefined;
+      void (async () => {
+        const entries = await readWorkspaceEmbedEntries();
+        const visited = new Set<string>();
+        if (this.filePath) visited.add(normalizeEmbedPathKey(this.filePath));
+
+        const loaded = await loadNoteEmbed(this.raw, {
+          currentFilePath: this.filePath,
+          currentContent: currentDocContent,
+          entries,
+          visited,
+        });
+
+        let renderedHtml = '';
+        if (loaded.status === 'ok') {
+          const nextVisited = new Set(visited);
+          if (loaded.resolvedPath) nextVisited.add(normalizeEmbedPathKey(loaded.resolvedPath));
+          const expanded = await expandNoteEmbedsInMarkdown(loaded.markdown, {
+            currentFilePath: loaded.resolvedPath ?? this.filePath,
+            entries,
+            visited: nextVisited,
+            maxDepth: 4,
+          });
+          renderedHtml = rewriteImageUrls(
+            renderMarkdown(expanded),
+            extractImageRoot(expanded),
+            loaded.resolvedPath ?? this.filePath,
+            { useRemoteCache: true },
+          );
+        }
+
+        const entry: CachedEmbedRender = {
+          status: loaded.status,
+          html: renderedHtml,
+          resolvedPath: loaded.resolvedPath,
+          display: loaded.display,
+          ts: Date.now(),
+        };
+        if (!isSameFile) {
+          noteEmbedRenderCache.set(this.cacheKey, entry);
+        }
+        if (card.isConnected) {
+          applyResult(entry);
+        }
+      })();
+    }
+
+    observeWidgetHeight(this.heightKey, card);
+    return card;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
+  }
+
+  ignoreEvent(event: Event): boolean {
+    if (event.type === 'contextmenu') return true;
+    if (event instanceof MouseEvent && event.button === 2) return true;
+    return event.target instanceof Element && event.target.closest('a') !== null;
   }
 }
 
@@ -1751,6 +2511,30 @@ class MathWidget extends WidgetType {
     this.source = source;
   }
 
+  private get heightKey(): string {
+    return `math:${fastWidgetHash(this.source)}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    if (remembered > 0) return remembered;
+    // Estimate display-math height before first mount so scrolling through a
+    // fresh LaTeX-heavy document never shocks CodeMirror's heightMap by +500px
+    // (which causes "Viewport failed to stabilize", flicker, and scroll jumps).
+    const contentLines = this.source.split('\n').filter((l) => {
+      const t = l.trim();
+      return t !== '' && t !== '$$' && t !== '\\[' && t !== '\\]';
+    });
+    const rowBreaks = (this.source.match(/\\\\/g) ?? []).length;
+    const visualRows = Math.max(1, contentLines.length, rowBreaks + 1);
+    const hasTallOps =
+      /\\(?:frac|dfrac|tfrac|sum|int|prod|lim|begin\{(?:matrix|pmatrix|bmatrix|vmatrix|Bmatrix|Vmatrix|cases|aligned|align|gather|split|array))/.test(
+        this.source,
+      );
+    const rowPx = hasTallOps ? 36 : 26;
+    return Math.min(640, Math.max(64, visualRows * rowPx + 36));
+  }
+
   eq(other: MathWidget): boolean {
     return other.source === this.source && other.deps === this.deps;
   }
@@ -1758,13 +2542,22 @@ class MathWidget extends WidgetType {
   toDOM(): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = 'cm-live-block cm-live-block--math';
+    // Isolate KaTeX DOM from CodeMirror's contentEditable surface so IME
+    // composition on the line right below a collapsed `$$...$$` block never
+    // bleeds into the MathML / aria-hidden spans.
+    wrap.contentEditable = 'false';
     try {
-      wrap.innerHTML = renderMarkdown(this.source);
+      wrap.innerHTML = renderMarkdown(dedentTableSource(this.source));
     } catch (e) {
       wrap.classList.add('cm-live-block--broken');
       wrap.textContent = `∑ ${(e as Error).message}`;
     }
+    observeWidgetHeight(this.heightKey, wrap);
     return wrap;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
   }
 
   ignoreEvent(): boolean {
@@ -1792,6 +2585,9 @@ class InlineMathWidget extends WidgetType {
   toDOM(): HTMLElement {
     const span = document.createElement('span');
     span.className = 'cm-live-inline-math';
+    // Isolate KaTeX MathML / aria-hidden subtree from CodeMirror's contentEditable
+    // selection engine so caret placement never gets trapped inside an inline formula.
+    span.contentEditable = 'false';
     // KaTeX still loading (render-deps.ts): show the source, which is what
     // the line reads without the widget; the load triggers a rebuild.
     const katex = getKatex();
@@ -1825,7 +2621,7 @@ class InlineMathWidget extends WidgetType {
 //   - currency like `$5` / `$5 and $10`: an opening `$` can't be followed by
 //     whitespace, and a closing `$` followed by a digit is rejected.
 //   - empty or space-padded content (`$ $`, `$x $`) is rejected.
-function inlineMathSpans(text: string): Array<{ start: number; end: number; tex: string }> {
+export function inlineMathSpans(text: string): Array<{ start: number; end: number; tex: string }> {
   const spans: Array<{ start: number; end: number; tex: string }> = [];
   const n = text.length;
   // Mask out inline-code spans (matched backtick runs of equal length).
@@ -2046,6 +2842,23 @@ class TableFoldToggleWidget extends WidgetType {
   }
 }
 
+function openMermaidZoomOverlay(wrap: HTMLElement): void {
+  const svg = wrap.querySelector('svg');
+  if (!svg) return;
+  const zh = typeof document !== 'undefined' && document.documentElement.lang?.startsWith('zh');
+  openImageOverlay({
+    source: svg,
+    strings: {
+      close: zh ? '关闭' : 'Close',
+      zoomIn: zh ? '放大' : 'Zoom in',
+      zoomOut: zh ? '缩小' : 'Zoom out',
+      resetZoom: zh ? '重置缩放' : 'Reset zoom',
+      image: zh ? '图片' : 'Image',
+      diagram: zh ? '图表' : 'Diagram',
+    },
+  });
+}
+
 class MermaidWidget extends WidgetType {
   /** Whether the cache held a finished result when this widget was built. */
   private readonly settled: boolean;
@@ -2060,6 +2873,15 @@ class MermaidWidget extends WidgetType {
     this.filePath = filePath;
     const cached = peekMermaidSvg(theme, source);
     this.settled = !!(cached && (cached.svg || cached.error));
+  }
+
+  private get heightKey(): string {
+    return `mermaid:${this.theme}:${fastWidgetHash(this.source)}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    return remembered > 0 ? remembered : 220;
   }
 
   eq(other: MermaidWidget): boolean {
@@ -2081,11 +2903,41 @@ class MermaidWidget extends WidgetType {
     if (cached?.svg) {
       wrap.innerHTML = cached.svg;
       bindMermaidInteractions(wrap, cached.bindFunctions);
+      const zoomBtn = document.createElement('button');
+      zoomBtn.type = 'button';
+      zoomBtn.className = 'cm-mermaid-zoom-btn';
+      zoomBtn.title = '放大查看 / Zoom';
+      zoomBtn.setAttribute('aria-label', 'Zoom diagram');
+      zoomBtn.textContent = '⤢';
+      zoomBtn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      zoomBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openMermaidZoomOverlay(wrap);
+      });
+      wrap.appendChild(zoomBtn);
+      wrap.addEventListener('mousedown', (ev) => {
+        if ((ev.target as Element | null)?.closest?.('a, button')) return;
+        // Prevent CodeMirror from moving the caret into the fenced body on click
+        // (unfolding is handled by the `+` / `−` button on the opening fence line).
+        if (ev.button === 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      });
       wrap.addEventListener('click', (ev) => {
         const anchor = (ev.target as Element | null)?.closest?.('a');
         if (anchor) {
           openRenderedLink(anchor, ev, this.filePath);
+          return;
         }
+        if ((ev.target as Element | null)?.closest?.('button')) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        openMermaidZoomOverlay(wrap);
       });
     } else if (cached?.error) {
       wrap.classList.add('cm-live-block--broken');
@@ -2104,10 +2956,22 @@ class MermaidWidget extends WidgetType {
         scheduleRelayout();
       });
     }
+    if (this.settled) {
+      observeWidgetHeight(this.heightKey, wrap);
+    }
     return wrap;
   }
 
-  ignoreEvent(): boolean {
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
+  }
+
+  ignoreEvent(ev: Event): boolean {
+    const target = ev.target as Element | null;
+    if (target?.closest?.('.cm-mermaid-zoom-btn')) return true;
+    if (this.settled && (ev.type === 'mousedown' || ev.type === 'click' || ev.type === 'dblclick')) {
+      return !target?.closest?.('a');
+    }
     return false;
   }
 }
@@ -2126,6 +2990,15 @@ class PlantumlWidget extends WidgetType {
     this.source = source;
     this.url = url;
   }
+  private get heightKey(): string {
+    return `plantuml:${this.url}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    return remembered > 0 ? remembered : 220;
+  }
+
   eq(other: PlantumlWidget): boolean {
     return other.source === this.source && other.url === this.url;
   }
@@ -2138,19 +3011,20 @@ class PlantumlWidget extends WidgetType {
     img.alt = 'PlantUML diagram';
     img.src = this.url;
     img.addEventListener('load', () => {
-      try {
-        window.dispatchEvent(new CustomEvent('solomd:cm-relayout'));
-      } catch {}
+      scheduleMeasure();
     });
     img.addEventListener('error', () => {
       wrap.classList.add('cm-live-block--broken');
       wrap.textContent = 'PlantUML render failed — check the server setting';
-      try {
-        window.dispatchEvent(new CustomEvent('solomd:cm-relayout'));
-      } catch {}
+      scheduleMeasure();
     });
     wrap.appendChild(img);
+    observeWidgetHeight(this.heightKey, wrap);
     return wrap;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
   }
 
   ignoreEvent(): boolean {
@@ -2167,6 +3041,15 @@ class MarkmapWidget extends WidgetType {
     this.source = source;
   }
 
+  private get heightKey(): string {
+    return `markmap:${fastWidgetHash(this.source)}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    return remembered > 0 ? remembered : 220;
+  }
+
   eq(other: MarkmapWidget): boolean {
     return other.source === this.source;
   }
@@ -2175,7 +3058,12 @@ class MarkmapWidget extends WidgetType {
     const wrap = document.createElement('div');
     wrap.className = 'cm-live-block cm-live-block--mermaid cm-live-block--markmap';
     wrap.innerHTML = renderMarkmapSvg(this.source);
+    observeWidgetHeight(this.heightKey, wrap);
     return wrap;
+  }
+
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
   }
 
   ignoreEvent(): boolean {
@@ -2186,25 +3074,92 @@ class MarkmapWidget extends WidgetType {
 // Gitee #IK9BC3 — ```excalidraw fenced scene rendered synchronously as a vector SVG.
 class ExcalidrawWidget extends WidgetType {
   readonly source: string;
+  readonly fenceIndex: number;
+  readonly boardId: string;
+  readonly opts: BlockOptions;
 
-  constructor(source: string) {
+  constructor(source: string, fenceIndex: number, boardId: string, opts: BlockOptions) {
     super();
     this.source = source;
+    this.fenceIndex = fenceIndex;
+    this.boardId = boardId;
+    this.opts = opts;
+  }
+
+  private get heightKey(): string {
+    return `excalidraw:${fastWidgetHash(this.source)}`;
+  }
+
+  get estimatedHeight(): number {
+    const remembered = getRememberedWidgetHeight(this.heightKey);
+    return remembered > 0 ? remembered : 220;
   }
 
   eq(other: ExcalidrawWidget): boolean {
-    return other.source === this.source;
+    return (
+      other.source === this.source &&
+      other.fenceIndex === this.fenceIndex &&
+      other.boardId === this.boardId
+    );
   }
 
   toDOM(): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = 'cm-live-block cm-live-block--mermaid cm-live-block--excalidraw';
     wrap.innerHTML = renderExcalidrawSvg(this.source);
+
+    const locale = this.opts.getBoardTheme?.().locale ?? 'en';
+    const isZh = locale.toLowerCase().startsWith('zh');
+    const editLabel = isZh ? '✎ 编辑画板' : '✎ Edit Excalidraw';
+
+    const openEditor = (ev: Event) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      window.dispatchEvent(
+        new CustomEvent('solomd:excalidraw-open', {
+          detail: {
+            tabId: this.opts.getTabId?.() ?? '',
+            fenceIndex: this.fenceIndex,
+            boardId: this.boardId,
+            sceneJson: this.source,
+          },
+        }),
+      );
+    };
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-excalidraw-edit-btn';
+    btn.textContent = editLabel;
+    btn.title = editLabel;
+    btn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    btn.addEventListener('click', openEditor);
+    wrap.appendChild(btn);
+
+    wrap.setAttribute('role', 'button');
+    wrap.setAttribute('tabindex', '0');
+    wrap.title = isZh ? '点击打开 Excalidraw 交互式画板' : 'Click to edit in Excalidraw';
+    wrap.addEventListener('mousedown', (ev) => {
+      if (ev.button === 0) ev.preventDefault();
+    });
+    wrap.addEventListener('click', openEditor);
+    wrap.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') openEditor(ev);
+    });
+
+    observeWidgetHeight(this.heightKey, wrap);
     return wrap;
   }
 
+  destroy(dom: HTMLElement): void {
+    unobserveWidgetHeight(dom);
+  }
+
   ignoreEvent(): boolean {
-    return false;
+    return true;
   }
 }
 
@@ -2449,6 +3404,7 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
         // visible slice anyway, so this stays cheap.)
         const doc = state.doc;
         const lastLine = doc.lines;
+        let excalidrawFenceIndex = 0;
         const sourceLines = Array.from(
           { length: lastLine },
           (_, index) => doc.line(index + 1).text,
@@ -2510,6 +3466,7 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
           }
         }
         const imageRefs = extractImageReferenceDefinitions(sourceLines, fenceBody);
+        let lazyDocOutline: OutlineItem[] | null = null;
         let i = 1;
 
         // #626 — Leading YAML frontmatter block (`---\n...\n---` on line 1).
@@ -2528,8 +3485,9 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
           if (fmEndLine >= 2) {
             const cursorInside =
               keepSource ||
-              (cursorLine >= 1 && cursorLine <= fmEndLine) ||
-              (cursorLineEnd >= 1 && cursorLineEnd <= fmEndLine);
+              (!pureWysiwyg &&
+                ((cursorLine >= 1 && cursorLine <= fmEndLine) ||
+                  (cursorLineEnd >= 1 && cursorLineEnd <= fmEndLine)));
             if (!cursorInside) {
               const blockFrom = doc.line(1).from;
               const blockTo = doc.line(fmEndLine).to;
@@ -2554,6 +3512,52 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
           // Fence body (or closing fence): the content is code, never
           // live-renderable markdown — skip every scan below.
           if (fenceBody[i - 1]) {
+            i += 1;
+            continue;
+          }
+
+          // #836 — Standalone `[TOC]` line renders as a clickable Table of
+          // Contents block in Live Edit while the caret is outside the line.
+          if (/^\s*\[toc\]\s*$/i.test(line.text)) {
+            const cursorInside =
+              keepSource ||
+              (!pureWysiwyg && (cursorLine === i || cursorLineEnd === i));
+            if (!cursorInside) {
+              if (!lazyDocOutline) {
+                lazyDocOutline = extractOutline(sourceLines.join('\n'));
+              }
+              builder.add(
+                line.from,
+                line.to,
+                Decoration.replace({
+                  widget: new TocBlockWidget(lazyDocOutline),
+                  block: true,
+                }),
+              );
+            }
+            i += 1;
+            continue;
+          }
+
+          // #837 — Standalone Obsidian note / block embed line (`![[Note]]`,
+          // `![[Note#^id]]`, `![[Note#Heading]]`, `![[E:/.../Note.md]]`).
+          // Image embeds (`![[pic.png]]`) are excluded by `isNoteEmbedTarget`
+          // and continue flowing to `ImageWidget` below.
+          const noteEmbedMatch = /^\s*!\[\[([^\[\]\n]+?)\]\]\s*$/.exec(line.text);
+          if (noteEmbedMatch && isNoteEmbedTarget(noteEmbedMatch[1])) {
+            const cursorInside =
+              keepSource ||
+              (!pureWysiwyg && (cursorLine === i || cursorLineEnd === i));
+            if (!cursorInside) {
+              builder.add(
+                line.from,
+                line.to,
+                Decoration.replace({
+                  widget: new NoteEmbedWidget(noteEmbedMatch[1], opts.getFilePath?.()),
+                  block: true,
+                }),
+              );
+            }
             i += 1;
             continue;
           }
@@ -2587,8 +3591,14 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
                   block: true,
                 }),
               );
+              i = endI + 1;
+              continue;
             }
-            i = endI + 1;
+            // #732 — When the cursor is inside a multi-line HTML wrapper (such
+            // as `<div align="center">…</div>` at the top of a README), do NOT
+            // skip lines `i+1..endI` — let inner Markdown images/badges/tables
+            // still render their live widgets instead of staying raw text.
+            i += 1;
             continue;
           }
 
@@ -2634,10 +3644,9 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
             const filePath = opts.getFilePath?.();
             const src = resolveImageSrc(imgSpan.src, root, filePath);
             const localPath = resolveImagePath(imgSpan.src, root, filePath);
-            const needsFallback =
-              isLocalSvgPath(localPath) ||
-              localPath.startsWith('saf:') ||
-              /^\/(?:storage\/emulated\/0|sdcard)\//i.test(localPath);
+            const fallbackPaths = resolveImageFallbackPaths(imgSpan.src, root, filePath);
+            const fallbackSrcs = resolveImageFallbackSrcs(imgSpan.src, root, filePath);
+            const needsFallback = isLocalImagePath(localPath);
             const imageWidget = new ImageWidget(
               src,
               imgSpan.alt,
@@ -2646,6 +3655,8 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
               false,
               imgSpan.width ?? null,
               imgSpan.height ?? null,
+              fallbackSrcs,
+              fallbackPaths,
             );
             if (pureWysiwyg) {
               builder.add(
@@ -2674,8 +3685,11 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
             const closeDelim = isBracket ? '\\]' : '$$';
             // Single-line `$$ ... $$` or `\[ ... \]`?
             if (trimmedLine.endsWith(closeDelim) && trimmedLine.length > 4) {
+              // Always keep math source editable while the cursor is inside it
+              // (even in Pure WYSIWYG mode) so typing or pressing Enter never
+              // traps IME composition against an atomic `block: true` widget.
               const cursorInside =
-                keepSource || (!pureWysiwyg && (cursorLine === i || cursorLineEnd === i));
+                keepSource || cursorLine === i || cursorLineEnd === i;
               if (!cursorInside) {
                 builder.add(
                   line.from,
@@ -2690,24 +3704,31 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
               continue;
             }
             // Multi-line block — scan forward for the closing `$$` or `\]` line.
+            // Cap lookahead and stop on code fences / ATX headings so a stray
+            // unclosed `$$` while editing never swallows hundreds of lines below.
+            const maxMathEnd = Math.min(lastLine, i + 150);
             let endI = i + 1;
-            while (endI <= lastLine) {
+            let closedMath = false;
+            while (endI <= maxMathEnd) {
               const nextTrimmed = doc.line(endI).text.trim();
+              if (/^(?:`{3,}|~{3,}|#{1,6}[ \t])/.test(nextTrimmed)) {
+                break;
+              }
               if (
                 isBracket
                   ? nextTrimmed.startsWith('\\]') || nextTrimmed.endsWith('\\]')
                   : nextTrimmed.startsWith('$$') || nextTrimmed.endsWith('$$')
               ) {
+                closedMath = true;
                 break;
               }
               endI += 1;
             }
-            if (endI <= lastLine) {
+            if (closedMath && endI <= lastLine) {
               const cursorInside =
                 keepSource ||
-                (!pureWysiwyg &&
-                  ((cursorLine >= i && cursorLine <= endI) ||
-                    (cursorLineEnd >= i && cursorLineEnd <= endI)));
+                (cursorLine >= i && cursorLine <= endI) ||
+                (cursorLineEnd >= i && cursorLineEnd <= endI);
               if (!cursorInside) {
                 const blockFrom = doc.line(i).from;
                 const blockTo = doc.line(endI).to;
@@ -2923,14 +3944,19 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
           }
 
           // Gitee #IK9BC3 — ```excalidraw fenced drawing block.
-          if (/^\s*(`{3,}|~{3,})\s*excalidraw\s*$/i.test(line.text)) {
+          const excalidrawOpen = /^\s*(`{3,}|~{3,})\s*(excalidraw(?:\b[^\n]*)?)$/i.exec(line.text);
+          if (excalidrawOpen) {
+            const openTicks = excalidrawOpen[1];
+            const closeRe = new RegExp(`^\\s*\\${openTicks[0]}{${openTicks.length},}\\s*$`);
             let endI = i + 1;
             while (endI <= lastLine) {
               const next = doc.line(endI);
-              if (/^\s*(`{3,}|~{3,})\s*$/.test(next.text)) break;
+              if (closeRe.test(next.text)) break;
               endI += 1;
             }
             if (endI <= lastLine) {
+              const curExcalidrawIdx = excalidrawFenceIndex++;
+              const boardId = extractExcalidrawFenceId(excalidrawOpen[2]);
               let body = '';
               for (let k = i + 1; k < endI; k++) {
                 body += (k > i + 1 ? '\n' : '') + doc.line(k).text;
@@ -2939,18 +3965,12 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
               const blockTo = doc.line(endI).to;
               const foldMap = state.field(mermaidFoldState, false);
               const foldOverride = foldMap?.get(i);
-              const cursorInsideBody =
-                !pureWysiwyg &&
-                ((cursorLine >= i + 1 && cursorLine < endI) ||
-                  (cursorLineEnd >= i + 1 && cursorLineEnd < endI));
               const defaultCollapsed = !keepSource;
               const collapsed = pureWysiwyg
                 ? true
-                : cursorInsideBody
-                  ? false
-                  : foldOverride !== undefined
-                    ? foldOverride
-                    : defaultCollapsed;
+                : foldOverride !== undefined
+                  ? foldOverride
+                  : defaultCollapsed;
               if (!pureWysiwyg) {
                 builder.add(
                   blockFrom,
@@ -2968,7 +3988,7 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
                   bodyFrom,
                   blockTo,
                   Decoration.replace({
-                    widget: new ExcalidrawWidget(body),
+                    widget: new ExcalidrawWidget(body, curExcalidrawIdx, boardId, opts),
                     block: true,
                   }),
                 );
@@ -2977,7 +3997,7 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
                   blockTo,
                   blockTo,
                   Decoration.widget({
-                    widget: new ExcalidrawWidget(body),
+                    widget: new ExcalidrawWidget(body, curExcalidrawIdx, boardId, opts),
                     block: true,
                     side: 1,
                   }),
@@ -3147,10 +4167,9 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
             const filePath = opts.getFilePath?.();
             const src = resolveImageSrc(firstImg.src, root, filePath);
             const localPath = resolveImagePath(firstImg.src, root, filePath);
-            const needsFallback =
-              isLocalSvgPath(localPath) ||
-              localPath.startsWith('saf:') ||
-              /^\/(?:storage\/emulated\/0|sdcard)\//i.test(localPath);
+            const fallbackPaths = resolveImageFallbackPaths(firstImg.src, root, filePath);
+            const fallbackSrcs = resolveImageFallbackSrcs(firstImg.src, root, filePath);
+            const needsFallback = isLocalImagePath(localPath);
             builder.add(
               line.to,
               line.to,
@@ -3163,6 +4182,8 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
                   false,
                   firstImg.width ?? null,
                   firstImg.height ?? null,
+                  fallbackSrcs,
+                  fallbackPaths,
                 ),
                 block: true,
                 side: 1,
@@ -3189,10 +4210,9 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
               for (const imgSpan of lineImages) {
                 const src = resolveImageSrc(imgSpan.src, root, filePath);
                 const localPath = resolveImagePath(imgSpan.src, root, filePath);
-                const needsFallback =
-                  isLocalSvgPath(localPath) ||
-                  localPath.startsWith('saf:') ||
-                  /^\/(?:storage\/emulated\/0|sdcard)\//i.test(localPath);
+                const fallbackPaths = resolveImageFallbackPaths(imgSpan.src, root, filePath);
+                const fallbackSrcs = resolveImageFallbackSrcs(imgSpan.src, root, filePath);
+                const needsFallback = isLocalImagePath(localPath);
                 inlineSpans.push({
                   start: imgSpan.start,
                   end: imgSpan.end,
@@ -3205,6 +4225,8 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
                       true,
                       imgSpan.width ?? null,
                       imgSpan.height ?? null,
+                      fallbackSrcs,
+                      fallbackPaths,
                     ),
                   }),
                 });
@@ -3243,17 +4265,27 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
  * async-Mermaid `solomd:cm-relayout` window event into a field recompute.
  */
 export function liveBlocksExtension(opts: BlockOptions = {}) {
+  let lastBuiltDeps = renderDepsVersion();
+  const buildWithDeps = (state: EditorState) => {
+    lastBuiltDeps = renderDepsVersion();
+    return buildBlockDecorations(state, opts);
+  };
   const field = StateField.define<DecorationSet>({
-    create: (state) => buildBlockDecorations(state, opts),
+    create: (state) => buildWithDeps(state),
     update(deco, tr) {
       // Rebuild on edits, on a relayout signal (Mermaid SVG ready), and on
       // the drag-end flush. Selection moves rebuild too (cursor entering a
       // block reveals its source), but not mid-drag — see cm-drag-aware.ts.
       const frozen = frozenFieldDuringComposition(tr, deco);
       if (frozen) return frozen;
-      if (isImeSafeFlushTransaction(tr)) return buildBlockDecorations(tr.state, opts);
-      if (tr.docChanged) return buildBlockDecorations(tr.state, opts);
-      if (isDragEndTransaction(tr)) return buildBlockDecorations(tr.state, opts);
+      if (isImeSafeFlushTransaction(tr)) return buildWithDeps(tr.state);
+      if (tr.docChanged) return buildWithDeps(tr.state);
+      if (isDragEndTransaction(tr)) {
+        if (opts.keepSource?.() === true || opts.pureWysiwyg?.() === true) {
+          return deco.map(tr.changes);
+        }
+        return buildWithDeps(tr.state);
+      }
       // Freeze block widget replacements completely during pointer drag so
       // incremental Lezer parsing (~700 lines into a large file) or async
       // Mermaid relayouts cannot mount/unmount widgets mid-drag and shift the
@@ -3271,7 +4303,7 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
             e.is(resetBlockFoldOverridesEffect),
         )
       ) {
-        return buildBlockDecorations(tr.state, opts);
+        return buildWithDeps(tr.state);
       }
       if (tr.selection) {
         // `buildBlockDecorations` only depends on the 1-indexed start/end line
@@ -3279,7 +4311,7 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
         // `keepSource` is active). Skipping intra-line selection updates avoids
         // rebuilding all block decorations on every character typed in Find
         // (`a` -> `ab` -> `abc`) or intra-line `Enter` match jumps.
-        if (opts.keepSource?.() === true || opts.pureWysiwyg?.() === true) {
+        if (opts.keepSource?.() === true) {
           return deco.map(tr.changes);
         }
         const prevSel = tr.startState.selection.main;
@@ -3289,6 +4321,39 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
         const nextFromLine = tr.state.doc.lineAt(nextSel.from).number;
         const nextToLine = tr.state.doc.lineAt(nextSel.to).number;
         if (prevFromLine !== nextFromLine || prevToLine !== nextToLine) {
+          if (opts.pureWysiwyg?.() === true) {
+            // In Pure WYSIWYG mode only MathWidget reveals its source on
+            // cursor entry — rebuild only when moving into/out of a math block
+            // so ordinary navigation stays zero-cost.
+            let touchesMath = false;
+            deco.between(
+              tr.state.doc.line(nextFromLine).from,
+              tr.state.doc.line(nextToLine).to,
+              (_f, _t, d) => {
+                if ((d.spec as { widget?: unknown }).widget instanceof MathWidget) {
+                  touchesMath = true;
+                  return false;
+                }
+              },
+            );
+            if (!touchesMath) {
+              const prevStartText = tr.state.doc.line(prevFromLine).text.trim();
+              const prevEndText = tr.state.doc.line(prevToLine).text.trim();
+              const nextStartText = tr.state.doc.line(nextFromLine).text.trim();
+              const nextEndText = tr.state.doc.line(nextToLine).text.trim();
+              const isMathEdge = (t: string) =>
+                t.startsWith('$$') || t.endsWith('$$') || t.startsWith('\\[') || t.endsWith('\\]');
+              if (
+                isMathEdge(prevStartText) ||
+                isMathEdge(prevEndText) ||
+                isMathEdge(nextStartText) ||
+                isMathEdge(nextEndText)
+              ) {
+                touchesMath = true;
+              }
+            }
+            if (!touchesMath) return deco.map(tr.changes);
+          }
           return buildBlockDecorations(tr.state, opts);
         }
       }
@@ -3304,19 +4369,54 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
   });
 
   // Mermaid renders asynchronously; when its SVG cache fills, the widget
-  // fires `solomd:cm-relayout`. Translate that into a `relayoutEffect` so the
-  // field rebuilds and the widget remounts with the finished SVG.
+  // fires `solomd:cm-relayout` to rebuild decorations and mount the finished SVG.
+  // Pure height updates (images loading, <details> toggle, PlantUML load,
+  // ResizeObserver) fire `solomd:cm-measure` instead, which only calls
+  // `view.requestMeasure()` so widgets are never torn down or remounted.
   const relayout = ViewPlugin.fromClass(
     class {
       private readonly onRelayout: () => void;
+      private readonly onMeasure: () => void;
+      private destroyed = false;
+      private relayoutPending = false;
       constructor(view: EditorView) {
         this.onRelayout = () => {
-          view.dispatch({ effects: relayoutEffect.of(null) });
+          // Discussion #627 — Defer `view.dispatch` to a microtask so an async
+          // KaTeX / Mermaid load completing mid-CM6-update never throws a
+          // re-entrant dispatch error and leaves `math-pending` stuck on screen.
+          if (this.destroyed || this.relayoutPending) return;
+          this.relayoutPending = true;
+          queueMicrotask(() => {
+            this.relayoutPending = false;
+            if (this.destroyed) return;
+            try {
+              view.dispatch({ effects: relayoutEffect.of(null) });
+            } catch {
+              requestAnimationFrame(() => {
+                if (this.destroyed) return;
+                try {
+                  view.dispatch({ effects: relayoutEffect.of(null) });
+                } catch {}
+              });
+            }
+          });
+        };
+        this.onMeasure = () => {
+          view.requestMeasure();
         };
         window.addEventListener('solomd:cm-relayout', this.onRelayout);
+        window.addEventListener('solomd:cm-measure', this.onMeasure);
+        // Discussion #627 — Cold-open race: if KaTeX/hljs finished loading
+        // between `StateField.create` and `ViewPlugin` mount, trigger an
+        // immediate relayout so formulas in tables/lines render right away.
+        if (renderDepsVersion() !== lastBuiltDeps) {
+          this.onRelayout();
+        }
       }
       destroy() {
+        this.destroyed = true;
         window.removeEventListener('solomd:cm-relayout', this.onRelayout);
+        window.removeEventListener('solomd:cm-measure', this.onMeasure);
       }
     },
   );
@@ -3438,6 +4538,7 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
 
   const tableSearchHighlighter = ViewPlugin.fromClass(
     class {
+      private hadActiveQuery = false;
       constructor(view: EditorView) {
         this.sync(view, false);
       }
@@ -3451,6 +4552,11 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
         }
       }
       sync(view: EditorView, scrollCurrent: boolean) {
+        const panelActive = searchPanelOpen(view.state) && !!getSearchQuery(view.state).search;
+        const extActive = !!(view.state.field(externalSearchQueryField, false) ?? '');
+        const active = panelActive || extActive;
+        if (!active && !this.hadActiveQuery) return;
+        this.hadActiveQuery = active;
         const tables = view.dom.querySelectorAll<HTMLElement>('.cm-live-block--table');
         if (tables.length === 0) return;
         let currentMark: HTMLElement | null = null;
@@ -3500,6 +4606,8 @@ export const liveBlocksTheme = EditorView.theme({
     height: 'auto',
     borderRadius: '6px',
     display: 'block',
+    marginLeft: 'var(--media-margin-left, 0)',
+    marginRight: 'var(--media-margin-right, auto)',
   },
   '.cm-live-block--image-inline': {
     display: 'inline-block',
@@ -3510,11 +4618,31 @@ export const liveBlocksTheme = EditorView.theme({
   '.cm-live-block--html': {
     maxWidth: '100%',
     overflowX: 'auto',
+    whiteSpace: 'normal',
+    padding: '0.25em 0',
+  },
+  '.cm-live-block--html > :first-child': {
+    marginTop: '0',
+  },
+  '.cm-live-block--html > :last-child': {
+    marginBottom: '0',
+  },
+  '.cm-live-block--html pre': {
+    whiteSpace: 'pre-wrap',
   },
   '.cm-live-block--html img': {
     maxWidth: '100%',
     height: 'auto',
     borderRadius: '6px',
+  },
+  // #716 — Standalone HTML <img> tags (e.g. `<img src="..." />`, `<p><img></p>`,
+  // `<a><img></a>`, `<figure><img></figure>`, including when markdown-it wraps
+  // raw `html_block` tokens inside `<div data-source-line="...">`) honor the
+  // unified media alignment setting.
+  '.cm-live-block--html > img, .cm-live-block--html > div[data-source-line] > img, .cm-live-block--html > p:has(> img:only-child) > img, .cm-live-block--html > div[data-source-line] > p:has(> img:only-child) > img, .cm-live-block--html > a:only-child > img, .cm-live-block--html > div[data-source-line] > a:only-child > img, .cm-live-block--html > figure > img, .cm-live-block--html > div[data-source-line] > figure > img': {
+    display: 'block',
+    marginLeft: 'var(--media-margin-left, 0)',
+    marginRight: 'var(--media-margin-right, auto)',
   },
   '.cm-live-block--html table': {
     width: '100%',
@@ -3523,13 +4651,108 @@ export const liveBlocksTheme = EditorView.theme({
   '.cm-live-block--html th, .cm-live-block--html td': {
     border: '1px solid var(--border)',
     padding: '6px 12px',
+    verticalAlign: 'middle',
   },
   '.cm-live-block--broken': {
     color: 'var(--text-faint)',
     fontStyle: 'italic',
   },
+  // #836 — Live Edit clickable `[TOC]` card
+  '.cm-live-block--toc': {
+    margin: '0.4em 0',
+    padding: '0.65em 0.9em',
+    border: '1px solid var(--border)',
+    borderRadius: '8px',
+    background: 'color-mix(in srgb, var(--bg-elev) 65%, transparent)',
+    whiteSpace: 'normal',
+  },
+  '.cm-live-toc__header': {
+    fontSize: '0.75em',
+    fontWeight: '600',
+    letterSpacing: '0.06em',
+    textTransform: 'uppercase',
+    color: 'var(--text-faint)',
+    marginBottom: '0.4em',
+  },
+  '.cm-live-toc__empty': {
+    fontSize: '0.88em',
+    color: 'var(--text-faint)',
+    fontStyle: 'italic',
+  },
+  '.cm-live-toc__list': {
+    listStyle: 'none',
+    margin: '0',
+    padding: '0',
+  },
+  '.cm-live-toc__item': {
+    lineHeight: '1.65',
+    margin: '0.05em 0',
+  },
+  '.cm-live-toc__link': {
+    color: 'var(--accent)',
+    textDecoration: 'none',
+    cursor: 'pointer',
+  },
+  '.cm-live-toc__link:hover': {
+    textDecoration: 'underline',
+  },
+  // #837 — Live Edit Obsidian note/block embed card
+  '.cm-live-block--note-embed': {
+    whiteSpace: 'normal',
+    maxWidth: '100%',
+  },
+  '.cm-live-block--note-embed .md-note-embed-card__body > :first-child': {
+    marginTop: '0',
+  },
+  '.cm-live-block--note-embed .md-note-embed-card__body > :last-child': {
+    marginBottom: '0',
+  },
+  '.cm-live-block--note-embed img': {
+    maxWidth: '100%',
+    height: 'auto',
+    borderRadius: '6px',
+  },
+  // #780 — Constrain live table blocks to the editor column width and scroll
+  // wide multi-column tables inside their own block container instead of
+  // forcing CodeMirror's `.cm-content` inline `flex-basis` past the pane width.
   '.cm-live-block--table': {
     position: 'relative',
+    maxWidth: '100%',
+    overflowX: 'auto',
+    boxSizing: 'border-box',
+  },
+  '.cm-mermaid-zoom-btn': {
+    position: 'absolute',
+    bottom: '8px',
+    right: '8px',
+    width: '28px',
+    height: '28px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    border: '1px solid var(--border)',
+    borderRadius: '6px',
+    background: 'color-mix(in srgb, var(--bg-elev) 90%, transparent)',
+    color: 'var(--text-muted)',
+    fontSize: '14px',
+    lineHeight: '1',
+    cursor: 'pointer',
+    opacity: '0',
+    transition: 'opacity 0.15s, color 0.15s, border-color 0.15s',
+    zIndex: '2',
+  },
+  '.cm-live-block--mermaid:hover .cm-mermaid-zoom-btn, .cm-mermaid-zoom-btn:focus-visible': {
+    opacity: '1',
+  },
+  '.cm-mermaid-zoom-btn:hover': {
+    color: 'var(--accent)',
+    borderColor: 'var(--accent)',
+  },
+  '.cm-live-block--table .cm-live-table__cell--selected': {
+    background: 'color-mix(in srgb, var(--accent) 18%, transparent)',
+    boxShadow: 'inset 0 0 0 1px var(--accent)',
+    userSelect: 'none',
+    WebkitUserSelect: 'none',
   },
   '.cm-table-source-btn': {
     position: 'absolute',
@@ -3574,13 +4797,12 @@ export const liveBlocksTheme = EditorView.theme({
     padding: '6px 12px',
     textAlign: 'left',
     minWidth: '48px',
+    verticalAlign: 'middle',
   },
+  // #533 / #791 — Keep empty table rows at 1-line height without `inline-block` +
+  // `overflow: hidden` baseline shift that pushed single-line cell text downward.
   '.cm-live-block--html th::after, .cm-live-block--html td::after, .cm-live-block--table th::after, .cm-live-block--table td::after': {
-    content: '"\\00a0"',
-    display: 'inline-block',
-    width: '0',
-    overflow: 'hidden',
-    visibility: 'hidden',
+    content: '"\\200b"',
   },
   '.cm-live-block--table thead th': {
     background: 'var(--bg-elev)',
@@ -3599,8 +4821,23 @@ export const liveBlocksTheme = EditorView.theme({
   // shared margin (see #155 note above) so the visual rhythm is unchanged.
   '.cm-live-block--math': {
     padding: '1em 0',
+    maxWidth: '100%',
+    boxSizing: 'border-box',
     overflowX: 'auto',
-    textAlign: 'center',
+    textAlign: 'var(--media-align, left)',
+    userSelect: 'none',
+    WebkitUserSelect: 'none',
+  },
+  // Zero inner vertical margins on rendered math blocks so CodeMirror's
+  // border-box height measurement matches the real layout height (#155).
+  '.cm-live-block--math p, .cm-live-block--math .md-math-block, .cm-live-block--math .katex-display': {
+    margin: '0',
+  },
+  // #719 — KaTeX's own `.katex-display` and `.katex-display > .katex` default
+  // to `text-align: center`, which overrides `.cm-live-block--math` for multi-line
+  // `$$...$$` display math blocks. Override them directly to honor `--media-align`.
+  '.cm-live-block--math .katex-display, .cm-live-block--math .katex-display > .katex': {
+    textAlign: 'var(--media-align, left)',
   },
   // #573 — Inline \dfrac / \frac inside consecutive list items or lines
   // overflows a `display: inline` (line-height: 1.2) span and collides
@@ -3613,14 +4850,22 @@ export const liveBlocksTheme = EditorView.theme({
   // #530 — Left-align Mermaid diagrams like images (instead of centered), and
   // style the `+` / `−` fold toggle button on the opening ` ```mermaid ` line.
   '.cm-live-block--mermaid': {
+    position: 'relative',
     padding: '0.8em 0 1.2em 0',
-    textAlign: 'left',
+    maxWidth: '100%',
+    boxSizing: 'border-box',
+    overflowX: 'auto',
+    textAlign: 'var(--media-align, left)',
+    cursor: 'zoom-in',
   },
   '.cm-live-block--mermaid svg': {
     maxWidth: '100%',
     height: 'auto',
     display: 'block',
-    margin: '0',
+    marginTop: '0',
+    marginBottom: '0',
+    marginLeft: 'var(--media-margin-left, 0)',
+    marginRight: 'var(--media-margin-right, auto)',
   },
   '.cm-mermaid-fold-btn': {
     display: 'inline-flex',
@@ -3722,6 +4967,42 @@ export const liveBlocksTheme = EditorView.theme({
   },
   '.cm-tldraw-fullscreen:hover': {
     opacity: '1',
+  },
+  '.cm-live-block--excalidraw': {
+    position: 'relative',
+    cursor: 'pointer',
+    border: '1px solid var(--border)',
+    borderRadius: '8px',
+    padding: '12px',
+    background: 'var(--bg)',
+    transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
+  },
+  '.cm-live-block--excalidraw:hover': {
+    borderColor: 'var(--accent, #3b82f6)',
+    boxShadow: '0 0 0 1px var(--accent, #3b82f6)',
+  },
+  '.cm-excalidraw-edit-btn': {
+    position: 'absolute',
+    top: '8px',
+    right: '8px',
+    zIndex: '4',
+    appearance: 'none',
+    border: '1px solid var(--border)',
+    background: 'var(--bg)',
+    color: 'var(--text)',
+    borderRadius: '6px',
+    padding: '3px 9px',
+    fontSize: '12px',
+    fontWeight: '500',
+    lineHeight: '1.3',
+    cursor: 'pointer',
+    opacity: '0.88',
+    boxShadow: '0 1px 3px rgba(0, 0, 0, 0.08)',
+  },
+  '.cm-excalidraw-edit-btn:hover': {
+    opacity: '1',
+    borderColor: 'var(--accent, #3b82f6)',
+    color: 'var(--accent, #3b82f6)',
   },
 });
 

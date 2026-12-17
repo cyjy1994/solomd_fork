@@ -29,6 +29,14 @@ const BLOCK_START_RE = new RegExp(
  * Return the zero-based line containing the matching close tag for a raw HTML
  * block, or null when `startIndex` is not a supported/complete block. Nested
  * containers of the same tag are counted.
+ *
+ * #836 — CommonMark Type-6 HTML blocks (such as Typora's unclosed
+ * `<div style='...'>\n <dt ...>Readme</dt>\n ...` banners terminated by a blank
+ * line) omit the closing `</div>`. When no matching `</tag>` exists anywhere
+ * later in the document, still recognize a contiguous non-blank HTML block
+ * whenever the opening tag carries attributes (e.g. `style=`/`class=`) or its
+ * body contains child HTML tags, while keeping bare incomplete stubs like
+ * `['<div>', 'missing close']` returning `null`.
  */
 export function findHtmlBlockEnd(
   lines: readonly string[],
@@ -50,6 +58,24 @@ export function findHtmlBlockEnd(
       else if (!/\/\s*>$/.test(token)) depth += 1;
     }
     if (depth === 0) return i;
+  }
+
+  // Fallback for CommonMark Type-6 unclosed HTML blocks (e.g. `<div style='...'>`
+  // with `<dt>`/`<b>` children terminated by a blank line, #836).
+  let contiguousEnd = startIndex;
+  let hasChildHtml = false;
+  const openSameTagRe = new RegExp(`^\\s*<${tag}\\b[^>]*>`, 'i');
+  for (let i = startIndex + 1; i < lines.length; i += 1) {
+    if (lines[i].trim() === '') break;
+    if (openSameTagRe.test(lines[i])) break;
+    contiguousEnd = i;
+    if (/<\/?[a-z][a-z0-9]*\b[^>]*>/i.test(lines[i])) {
+      hasChildHtml = true;
+    }
+  }
+  const openingHasAttr = /^<[a-z][a-z0-9]*\s+[a-z][a-z0-9:-]*\s*=/i.test(start[0].trim());
+  if (openingHasAttr || hasChildHtml) {
+    return contiguousEnd;
   }
   return null;
 }
@@ -185,8 +211,8 @@ export function findInlineHtmlSpans(line: string): LiveInlineHtmlSpan[] {
   return spans;
 }
 
-const SUP_SPAN_RE = /(?<![\\[\]^])\^([^\s^~\\](?:[^^\s\n]*?[^\s^~\\])?)\^(?!\^)/g;
-const SUB_SPAN_RE = /(?<![\\~])~([^\s~\\](?:[^~\s\n]*?[^\s~\\])?)~(?!~)/g;
+const SUP_SPAN_RE = /\^([^\s^~\\](?:[^^\s\n]*?[^\s^~\\])?)\^(?!\^)/g;
+const SUB_SPAN_RE = /~([^\s~\\](?:[^~\s\n]*?[^\s~\\])?)~(?!~)/g;
 
 /**
  * Find Markdown superscript `^sup^` and subscript `~sub~` spans (#284) on a
@@ -195,7 +221,7 @@ const SUB_SPAN_RE = /(?<![\\~])~([^\s~\\](?:[^~\s\n]*?[^\s~\\])?)~(?!~)/g;
  */
 export function findSupSubSpans(line: string): LiveInlineHtmlSpan[] {
   const masked = line
-    .replace(/\$\$[^$\n]+\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$/g, (m) => ' '.repeat(m.length))
+    .replace(/\$\$[^$\n]+\$\$|\$(?!\s)[^$\n]*?[^\s$]\$/g, (m) => ' '.repeat(m.length))
     .replace(/\[\^[^\]\n]+\]/g, (m) => ' '.repeat(m.length))
     .replace(/\]\([^)\n]*\)/g, (m) => ' '.repeat(m.length))
     .replace(/https?:\/\/\S+/g, (m) => ' '.repeat(m.length));
@@ -205,6 +231,8 @@ export function findSupSubSpans(line: string): LiveInlineHtmlSpan[] {
   let m: RegExpExecArray | null;
   while ((m = SUP_SPAN_RE.exec(masked)) !== null) {
     const start = m.index;
+    const prev = start > 0 ? masked[start - 1] : '';
+    if (prev && (prev === '\\' || prev === '[' || prev === ']' || prev === '^')) continue;
     const end = start + m[0].length;
     spans.push({
       kind: 'sup',
@@ -219,6 +247,8 @@ export function findSupSubSpans(line: string): LiveInlineHtmlSpan[] {
   SUB_SPAN_RE.lastIndex = 0;
   while ((m = SUB_SPAN_RE.exec(masked)) !== null) {
     const start = m.index;
+    const prev = start > 0 ? masked[start - 1] : '';
+    if (prev === '\\' || prev === '~') continue;
     const end = start + m[0].length;
     spans.push({
       kind: 'sub',

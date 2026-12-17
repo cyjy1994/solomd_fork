@@ -1,8 +1,8 @@
 //! MCP tool definitions + handlers.
 //!
-//! All sixteen tools live here. The four that write to disk (`write_note`,
-//! `append_to_note`, `autogit_rollback`, `export_note`) are gated by
-//! `allow_write` — when false they return an error explaining how to enable
+//! All seventeen tools live here. The five that write to disk (`write_note`,
+//! `edit_note`, `append_to_note`, `autogit_rollback`, `export_note`) are gated
+//! by `allow_write` — when false they return an error explaining how to enable
 //! them, and they are still listed so clients see consistent capabilities
 //! (this matches what most MCP servers do for safety toggles). The one
 //! exception is `export_note` when its Node backend is missing: then it is
@@ -230,6 +230,22 @@ pub struct WriteNoteArgs {
     /// If false (default), refuse to overwrite an existing file.
     #[serde(default)]
     pub allow_overwrite: Option<bool>,
+    /// Workspace selector — alias or absolute path. Default = first workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EditNoteArgs {
+    /// Path to an existing note (`.md`, `.markdown` or `.txt`).
+    pub path: String,
+    /// Exact text to find. Matched literally, not as a regex.
+    pub old_string: String,
+    /// Replacement text.
+    pub new_string: String,
+    /// Replace every occurrence instead of requiring a unique match.
+    #[serde(default)]
+    pub replace_all: Option<bool>,
     /// Workspace selector — alias or absolute path. Default = first workspace.
     #[serde(default)]
     pub workspace: Option<String>,
@@ -682,6 +698,91 @@ impl SoloMdServer {
         ]))
     }
 
+    /// Replace an exact substring in an existing note. Gated by
+    /// `--allow-write`.
+    #[tool(
+        name = "edit_note",
+        description = "Replace exact text inside an existing note (.md, .markdown or .txt). Requires --allow-write. `old_string` must match exactly once unless `replace_all` is true; zero or multiple matches return an error. Matching is literal (not a regex), and the rest of the file — including BOM and CRLF line endings — is left untouched. Returns the replacement count and bytes written. Pass `workspace` (alias or absolute path) to target a non-default workspace; omit it to use the first registered workspace."
+    )]
+    pub async fn edit_note(
+        &self,
+        args: Parameters<EditNoteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !self.inner.allow_write {
+            return Err(McpError::invalid_request(
+                "edit_note is disabled. Restart solomd-mcp with --allow-write to enable it.",
+                None,
+            ));
+        }
+        if args.0.old_string.is_empty() {
+            return Err(McpError::invalid_params(
+                "old_string must not be empty",
+                None,
+            ));
+        }
+        if args.0.old_string == args.0.new_string {
+            return Err(McpError::invalid_params(
+                "old_string and new_string are identical; nothing to replace",
+                None,
+            ));
+        }
+        let workspace = self
+            .resolve_workspace(args.0.workspace.as_deref())
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        // Same note-extension whitelist as `write_note` / `append_to_note`,
+        // checked on both the caller-supplied path and the canonical target.
+        if !is_note_extension(Path::new(&args.0.path)) {
+            return Err(McpError::invalid_params(
+                "edit_note only edits .md, .markdown or .txt files",
+                None,
+            ));
+        }
+        let path = safety::resolve_in(workspace, &args.0.path, true)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        if !is_note_extension(&path) {
+            return Err(McpError::invalid_params(
+                "edit_note only edits .md, .markdown or .txt files",
+                None,
+            ));
+        }
+        let existing = std::fs::read_to_string(&path)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let found = existing.matches(&args.0.old_string).count();
+        if found == 0 {
+            return Err(McpError::invalid_request(
+                format!("old_string not found in {}", path.display()),
+                None,
+            ));
+        }
+        let replace_all = args.0.replace_all.unwrap_or(false);
+        if found > 1 && !replace_all {
+            return Err(McpError::invalid_request(
+                format!(
+                    "old_string matches {found} times in {}. Pass replace_all=true or include more context to make it unique.",
+                    path.display()
+                ),
+                None,
+            ));
+        }
+        let updated = if replace_all {
+            existing.replace(&args.0.old_string, &args.0.new_string)
+        } else {
+            existing.replacen(&args.0.old_string, &args.0.new_string, 1)
+        };
+        let bytes = updated.len();
+        std::fs::write(&path, &updated)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let result = serde_json::json!({
+            "ok": true,
+            "replacements": if replace_all { found } else { 1 },
+            "bytes_written": bytes,
+            "path": path.to_string_lossy(),
+        });
+        Ok(CallToolResult::success(vec![
+            Content::json(result).map_err(|e| McpError::internal_error(e.to_string(), None))?
+        ]))
+    }
+
     // ---- v3.1 SoloMD-only tools (autogit / sync / share) -----------------
 
     /// List per-note commit history from SoloMD's AutoGit repo.
@@ -825,7 +926,7 @@ impl SoloMdServer {
     /// Append to an existing note. Gated by `--allow-write`.
     #[tool(
         name = "append_to_note",
-        description = "Append text to an existing note. Requires --allow-write. A newline is inserted between existing content and new text if needed. Pass `workspace` (alias or absolute path) to target a non-default workspace; omit it to use the first registered workspace."
+        description = "Append text to an existing note (.md, .markdown or .txt). Requires --allow-write. A newline is inserted between existing content and new text if needed. Pass `workspace` (alias or absolute path) to target a non-default workspace; omit it to use the first registered workspace."
     )]
     pub async fn append_to_note(
         &self,
@@ -840,8 +941,23 @@ impl SoloMdServer {
         let workspace = self
             .resolve_workspace(args.0.workspace.as_deref())
             .map_err(|e| McpError::invalid_params(e, None))?;
+        // #763 — Enforce the same note-extension whitelist as `write_note` on both
+        // the caller-supplied path and the canonicalized target (so symlinks or
+        // dotfiles like `.git/config` and `.solomd/*.json` can never be modified).
+        if !is_note_extension(Path::new(&args.0.path)) {
+            return Err(McpError::invalid_params(
+                "append_to_note only appends to .md, .markdown or .txt files",
+                None,
+            ));
+        }
         let path = safety::resolve_in(workspace, &args.0.path, true)
             .map_err(|e| McpError::invalid_params(e, None))?;
+        if !is_note_extension(&path) {
+            return Err(McpError::invalid_params(
+                "append_to_note only appends to .md, .markdown or .txt files",
+                None,
+            ));
+        }
         let mut existing = std::fs::read_to_string(&path)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         if !existing.ends_with('\n') && !existing.is_empty() {
@@ -1900,5 +2016,118 @@ mod tests {
             backlinks_from(&server, "sub/deep.md"),
             vec!["a.md", "b.md", "c.md"]
         );
+    }
+
+    #[test]
+    fn issue_763_append_to_note_enforces_note_extension_whitelist() {
+        let dir = fresh_dir("issue-763-append").canonicalize().unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join(".solomd")).unwrap();
+        let git_config = dir.join(".git/config");
+        let sync_json = dir.join(".solomd/sync.json");
+        let note_md = dir.join("note.md");
+        fs::write(&git_config, "[core]\n\trepositoryformatversion = 0\n").unwrap();
+        fs::write(&sync_json, "{\"ok\":true}\n").unwrap();
+        fs::write(&note_md, "# Hello\n").unwrap();
+
+        let server = SoloMdServer::new(vec![("v".into(), dir)], true);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        for blocked in [".git/config", ".solomd/sync.json"] {
+            let err = rt
+                .block_on(server.append_to_note(Parameters(AppendArgs {
+                    path: blocked.into(),
+                    content: "\n[injected]\n".into(),
+                    workspace: None,
+                })))
+                .expect_err(&format!("append_to_note must reject {blocked}"));
+            assert!(
+                err.message.contains("only appends to .md, .markdown or .txt"),
+                "unexpected error for {blocked}: {}",
+                err.message
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&git_config).unwrap(),
+            "[core]\n\trepositoryformatversion = 0\n"
+        );
+        assert_eq!(fs::read_to_string(&sync_json).unwrap(), "{\"ok\":true}\n");
+
+        // Legitimate .md note still appends cleanly
+        let ok = rt
+            .block_on(server.append_to_note(Parameters(AppendArgs {
+                path: "note.md".into(),
+                content: "World".into(),
+                workspace: None,
+            })))
+            .expect("append_to_note should allow .md files");
+        assert!(!ok.content.is_empty());
+        assert_eq!(fs::read_to_string(&note_md).unwrap(), "# Hello\nWorld");
+    }
+
+    // ----- issue #854: edit_note --------------------------------------------
+
+    fn edit(server: &SoloMdServer, path: &str, old: &str, new: &str, all: Option<bool>) -> Result<serde_json::Value, String> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        match rt.block_on(server.edit_note(Parameters(EditNoteArgs {
+            path: path.into(),
+            old_string: old.into(),
+            new_string: new.into(),
+            replace_all: all,
+            workspace: None,
+        }))) {
+            Ok(res) => {
+                let text = &res.content[0].as_text().unwrap().text;
+                Ok(serde_json::from_str(text).unwrap())
+            }
+            Err(e) => Err(e.message.to_string()),
+        }
+    }
+
+    #[test]
+    fn issue_854_edit_note_replaces_exact_text_and_preserves_bom_crlf() {
+        let dir = fresh_dir("issue-854-edit").canonicalize().unwrap();
+        let note = dir.join("note.md");
+        fs::write(&note, "\u{feff}# Title\r\n\r\nold body\r\n").unwrap();
+        let server = SoloMdServer::new(vec![("v".into(), dir)], true);
+
+        let v = edit(&server, "note.md", "old body", "new body", None).unwrap();
+        assert_eq!(v["replacements"], 1);
+        assert_eq!(v["bytes_written"], "\u{feff}# Title\r\n\r\nnew body\r\n".len());
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            "\u{feff}# Title\r\n\r\nnew body\r\n"
+        );
+    }
+
+    #[test]
+    fn issue_854_edit_note_refuses_ambiguous_missing_and_unsafe_edits() {
+        let dir = fresh_dir("issue-854-edit-bad").canonicalize().unwrap();
+        let dup = dir.join("dup.md");
+        fs::write(&dup, "alpha beta alpha\n").unwrap();
+        let server = SoloMdServer::new(vec![("v".into(), dir.clone())], true);
+
+        let err = edit(&server, "dup.md", "alpha", "gamma", None).unwrap_err();
+        assert!(err.contains("matches 2 times"), "got: {err}");
+        assert_eq!(fs::read_to_string(&dup).unwrap(), "alpha beta alpha\n");
+
+        let v = edit(&server, "dup.md", "alpha", "gamma", Some(true)).unwrap();
+        assert_eq!(v["replacements"], 2);
+        assert_eq!(fs::read_to_string(&dup).unwrap(), "gamma beta gamma\n");
+
+        let err = edit(&server, "dup.md", "missing", "x", None).unwrap_err();
+        assert!(err.contains("not found"), "got: {err}");
+        let err = edit(&server, "dup.md", "", "x", None).unwrap_err();
+        assert!(err.contains("must not be empty"), "got: {err}");
+        let err = edit(&server, "dup.md", "beta", "beta", None).unwrap_err();
+        assert!(err.contains("identical"), "got: {err}");
+        let err = edit(&server, "evil.sh", "x", "y", None).unwrap_err();
+        assert!(err.contains(".md"), "got: {err}");
+        let err = edit(&server, "nope.md", "x", "y", None).unwrap_err();
+        assert!(err.contains("not found"), "got: {err}");
+
+        let ro = SoloMdServer::new(vec![("v".into(), dir)], false);
+        let err = edit(&ro, "dup.md", "gamma", "delta", None).unwrap_err();
+        assert!(err.contains("--allow-write"), "got: {err}");
     }
 }

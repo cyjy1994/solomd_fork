@@ -31,7 +31,9 @@ import {
   LineRuleType,
   Bookmark,
 } from 'docx';
-import { mermaidToPng } from './diagram-export';
+import { mermaidToPng, svgStringToPng, tldrawToPng } from './diagram-export';
+import { renderMarkmapSvg } from './markmap-render';
+import { renderExcalidrawSvg } from './excalidraw';
 import { md, extractImageRoot, preprocessMarkdown } from './markdown';
 import { parseImageAltSize } from './md-image-url';
 import {
@@ -108,6 +110,8 @@ function htmlImageSrcs(html: string): string[] {
 /** Set per export run; buildBody's fence branch reads it. */
 let plantumlServerForRun: string | null = null;
 let mediaAlignmentForRun: (typeof AlignmentType)[keyof typeof AlignmentType] = AlignmentType.CENTER;
+let firstLineIndentTwipsForRun = 0;
+let numberedHeadingLevelsForRun = new Set<number>();
 
 function plantumlUrlFor(tok: Token): string | null {
   if (!plantumlServerForRun || tok.type !== 'fence') return null;
@@ -149,12 +153,26 @@ async function loadDocxImage(src: string, imageRoot: string | null, filePath?: s
   }
 }
 
+const DOCX_IMAGE_PREFETCH_CONCURRENCY = 4;
+
 async function prefetchImages(tokens: Token[], imageRoot: string | null, filePath?: string) {
   const srcs = new Set<string>();
   collectImageSrcs(tokens, srcs);
-  await Promise.all(
-    [...srcs].map(async (src) => srcImages.set(src, await loadDocxImage(src, imageRoot, filePath))),
+  const queue = [...srcs];
+  if (queue.length === 0) return;
+  let cursor = 0;
+  // #735 — Bounded concurrency prevents firing hundreds of simultaneous IPC
+  // image reads when exporting image-heavy documents (e.g. 289MB+ DOCX).
+  const workers = Array.from(
+    { length: Math.min(DOCX_IMAGE_PREFETCH_CONCURRENCY, queue.length) },
+    async () => {
+      while (cursor < queue.length) {
+        const src = queue[cursor++];
+        srcImages.set(src, await loadDocxImage(src, imageRoot, filePath));
+      }
+    },
   );
+  await Promise.all(workers);
 }
 
 function resolveDocxImageDim(
@@ -469,6 +487,7 @@ async function buildBody(
   filePath?: string,
   tocHeadings?: CollectedDocxHeading[],
   hasReference = false,
+  insideQuote = false,
 ): Promise<BlockChild[]> {
   const out: BlockChild[] = [];
   let i = 0;
@@ -502,6 +521,21 @@ async function buildBody(
               );
             }
           }
+        }
+        if (numberedHeadingLevelsForRun.has(rawLevelNum)) {
+          stripHeadingNumberPrefixFromInline(inline);
+        }
+        if (insideQuote) {
+          // #772 — Never promote nested headings inside blockquotes (e.g.
+          // `> - ### Title`) into Word's Heading1–6 navigation outline or TOC.
+          out.push(
+            new Paragraph({
+              children: buildRuns(inline, { bold: true }) as (TextRun | ImageRun)[],
+              ...(hasReference ? {} : { alignment: AlignmentType.LEFT }),
+              spacing: { before: 120, after: 80 },
+            })
+          );
+          break;
         }
         const headingRuns = buildRuns(inline);
         const anchorId = `_TocSolomd_${++nextHeadingAnchorId}`;
@@ -540,35 +574,49 @@ async function buildBody(
 
         // Check if this paragraph contains a standalone image (image-only paragraph)
         if (inline && isImageOnlyParagraph(inline)) {
-          const imgTok = inline.children!.find(c => c.type === 'image')!;
-          const src = imgTok.attrGet('src') || '';
-          const alt = imgTok.content || imgTok.attrGet('alt') || '';
-          const img = srcImages.get(src);
-          if (img) {
-            out.push(
-              new Paragraph({
-                children: [imageRun(img, alt, MAX_IMG_WIDTH, imgTok)],
-                alignment: mediaAlignmentForRun,
-                spacing: { before: 160, after: 160 },
-              })
-            );
-            break;
-          }
+          out.push(buildStandaloneImageParagraph(inline.children || []));
+          break;
+        }
 
-          // Fallback: placeholder for an image that could not be read
-          out.push(
-            new Paragraph({
-              children: [
-                new TextRun({
-                  text: src ? `[image: ${alt}] (${src})` : `[image: ${alt}]`,
-                  italics: true,
-                  color: '888888',
-                }),
-              ],
-              alignment: mediaAlignmentForRun,
-              spacing: { before: 160, after: 160 },
-            })
-          );
+        // #734 — When a list item or paragraph has text followed by a line break
+        // and an image-only line (e.g. `- Caption\n![...](...)` or `- Caption\n<img .../>`),
+        // split into separate Word paragraphs so the text stays left-aligned with its
+        // list marker while the image honors `mediaAlignmentForRun` (left/center/right).
+        const splitSegments = inline?.children ? splitInlineImageSegments(inline.children) : null;
+        if (splitSegments) {
+          let emittedListBullet = false;
+          for (const seg of splitSegments) {
+            if (seg.kind === 'image') {
+              out.push(buildStandaloneImageParagraph(seg.tokens));
+            } else {
+              const fakeInline = { ...inline, children: seg.tokens } as Token;
+              const attachList = isInList && isFirstListParagraph && !emittedListBullet && topList;
+              if (attachList) emittedListBullet = true;
+              out.push(
+                new Paragraph({
+                  alignment: AlignmentType.LEFT,
+                  children: buildRuns(fakeInline),
+                  spacing: isInList ? { before: 60, after: 60 } : { before: 120, after: 120 },
+                  ...(attachList && {
+                    numbering:
+                      topList.type === 'ordered'
+                        ? { reference: 'ordered-list', level: listLevel, instance: topList.instance }
+                        : undefined,
+                    bullet:
+                      topList.type === 'bullet'
+                        ? { level: listLevel }
+                        : undefined,
+                  }),
+                  ...(isInList && !attachList && {
+                    indent: { left: 720 * (listLevel + 1) },
+                  }),
+                  ...(!isInList && firstLineIndentTwipsForRun > 0 && {
+                    indent: { firstLine: firstLineIndentTwipsForRun },
+                  }),
+                })
+              );
+            }
+          }
           break;
         }
 
@@ -589,6 +637,9 @@ async function buildBody(
             }),
             ...(isInList && !isFirstListParagraph && {
               indent: { left: 720 * (listLevel + 1) },
+            }),
+            ...(!isInList && firstLineIndentTwipsForRun > 0 && {
+              indent: { firstLine: firstLineIndentTwipsForRun },
             }),
           })
         );
@@ -613,24 +664,56 @@ async function buildBody(
           i += 1;
           break;
         }
-        if (tok.type === 'fence' && (tok.info || '').trim().split(/\s+/)[0].toLowerCase() === 'mermaid') {
-          const png = await mermaidToPng(tok.content || '');
-          if (png) {
-            const dim = scaleDimensions(png.width, png.height);
+        if (tok.type === 'fence') {
+          const fenceLang = (tok.info || '').trim().split(/\s+/)[0].toLowerCase();
+          let diagramPng: Awaited<ReturnType<typeof mermaidToPng>> = null;
+          let diagramAlt = 'Diagram';
+          if (fenceLang === 'mermaid') {
+            diagramPng = await mermaidToPng(tok.content || '');
+            diagramAlt = 'Mermaid diagram';
+          } else if (fenceLang === 'tldraw') {
+            diagramPng = await tldrawToPng(tok.content || '');
+            diagramAlt = 'Whiteboard diagram';
+          } else if (fenceLang === 'markmap' || fenceLang === 'mm') {
+            diagramPng = await svgStringToPng(renderMarkmapSvg(tok.content || ''));
+            diagramAlt = 'Markmap mindmap';
+          } else if (fenceLang === 'excalidraw') {
+            diagramPng = await svgStringToPng(renderExcalidrawSvg(tok.content || ''));
+            diagramAlt = 'Excalidraw diagram';
+          }
+          if (diagramPng) {
+            const dim = scaleDimensions(diagramPng.width, diagramPng.height);
             out.push(
               new Paragraph({
                 children: [
                   new ImageRun({
                     type: 'png',
-                    data: png.data,
+                    data: diagramPng.data,
                     transformation: { width: dim.width, height: dim.height },
-                    altText: { name: 'Mermaid diagram', description: 'Mermaid diagram' },
+                    altText: { name: diagramAlt, description: diagramAlt },
                   }),
                 ],
                 alignment: mediaAlignmentForRun,
                 spacing: { before: 160, after: 160 },
               })
             );
+            i += 1;
+            break;
+          }
+        }
+        // #715 — Indented code blocks (`code_block`, NOT fenced `fence`) whose
+        // content is actually a Markdown pipe table (e.g. a table accidentally
+        // indented by 4+ spaces or a tab) should export as a real Word table
+        // rather than a shaded code block.
+        if (tok.type === 'code_block' && looksLikeMarkdownPipeTable(tok.content || '')) {
+          const dedented = (tok.content || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .join('\n');
+          const subTokens = md.parse(preprocessMarkdown(dedented), {});
+          const subBlocks = await buildBody(subTokens, imageRoot, filePath, tocHeadings, hasReference);
+          if (subBlocks.length > 0) {
+            out.push(...subBlocks);
             i += 1;
             break;
           }
@@ -668,6 +751,17 @@ async function buildBody(
           out.push(new Paragraph({ children: [new PageBreak()] }));
           i += 1;
           break;
+        }
+        // #715 — Convert HTML <table> blocks (e.g. pasted forms or merged-cell
+        // tables) into real Word <w:tbl> tables instead of dropping them.
+        if (/<table[\s>]/i.test(tok.content || '')) {
+          const htmlTable = buildHtmlTable(tok.content || '');
+          if (htmlTable) {
+            out.push(htmlTable);
+            out.push(new Paragraph({ text: '', spacing: { before: 0, after: 120 } }));
+            i += 1;
+            break;
+          }
         }
         // A pasted `<img>` block (common when copying from the web). Other
         // raw HTML still has no DOCX equivalent and is skipped as before.
@@ -717,23 +811,24 @@ async function buildBody(
         let j = 0;
         while (j < inner.length) {
           const t = inner[j];
-          if (t.type === 'paragraph_open') {
+          if (t.type === 'paragraph_open' || t.type === 'heading_open') {
+            const isQuoteHeading = t.type === 'heading_open';
             const inlineTok = inner[j + 1];
             const runs = inlineTok && inlineTok.type === 'inline'
-              ? buildRuns(inlineTok)
+              ? buildRuns(inlineTok, isQuoteHeading ? { bold: true } : undefined)
               : [];
             out.push(
               new Paragraph({
                 children: runs.length > 0 ? (runs as TextRun[]) : [new TextRun({ text: ' ' })],
                 alignment: AlignmentType.LEFT,
                 indent: { left: 360 },
-                spacing: { before: 80, after: 80 },
+                spacing: { before: isQuoteHeading ? 120 : 80, after: 80 },
                 border: {
                   left: { style: BorderStyle.SINGLE, size: 18, color: 'FF9F40', space: 8 },
                 },
               })
             );
-            // Skip paragraph_open, inline, paragraph_close
+            // Skip *_open, inline, *_close (kept out of Word's outline tree, #772)
             j += 3;
           } else {
             // Non-paragraph children (nested lists, fenced code, headings,
@@ -752,6 +847,8 @@ async function buildBody(
               imageRoot,
               filePath,
               tocHeadings,
+              hasReference,
+              true,
             );
             for (const b of nestedBlocks) out.push(b);
             j = sliceEnd;
@@ -797,19 +894,118 @@ async function buildBody(
   return out;
 }
 
-/** Check if an inline token's children consist of only a single image (possibly wrapped in a link). */
+/** Check whether a slice of inline tokens consists solely of a single image
+ *  (Markdown `![...](...)`, linked `[![...](...)](...)`, or raw HTML `<img ...>`). */
+function isStandaloneImageTokens(tokens: Token[]): boolean {
+  const nonWs = tokens.filter(
+    (c) => !(c.type === 'text' && !c.content.trim()) && c.type !== 'softbreak' && c.type !== 'hardbreak',
+  );
+  if (nonWs.length === 1 && nonWs[0].type === 'image') return true;
+  if (
+    nonWs.length === 1 &&
+    nonWs[0].type === 'html_inline' &&
+    htmlImageSrcs(nonWs[0].content || '').length > 0 &&
+    (nonWs[0].content || '').replace(HTML_IMG_RE, '').trim() === ''
+  ) {
+    return true;
+  }
+  if (
+    nonWs.length === 3 &&
+    nonWs[0].type === 'link_open' &&
+    nonWs[1].type === 'image' &&
+    nonWs[2].type === 'link_close'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Build a Word Paragraph for a standalone image token slice honoring `mediaAlignmentForRun`. */
+function buildStandaloneImageParagraph(tokens: Token[]): Paragraph {
+  const imgTok = tokens.find((c) => c.type === 'image');
+  if (imgTok) {
+    const src = imgTok.attrGet('src') || '';
+    const alt = imgTok.content || imgTok.attrGet('alt') || '';
+    const img = srcImages.get(src);
+    if (img) {
+      return new Paragraph({
+        children: [imageRun(img, alt, MAX_IMG_WIDTH, imgTok)],
+        alignment: mediaAlignmentForRun,
+        spacing: { before: 160, after: 160 },
+      });
+    }
+    return new Paragraph({
+      children: [
+        new TextRun({
+          text: src ? `[image: ${alt}] (${src})` : `[image: ${alt}]`,
+          italics: true,
+          color: '888888',
+        }),
+      ],
+      alignment: mediaAlignmentForRun,
+      spacing: { before: 160, after: 160 },
+    });
+  }
+  const htmlTok = tokens.find((c) => c.type === 'html_inline');
+  const srcs = htmlTok ? htmlImageSrcs(htmlTok.content || '') : [];
+  const runs: (ImageRun | TextRun)[] = [];
+  for (const src of srcs) {
+    const img = srcImages.get(src);
+    if (img) {
+      runs.push(imageRun(img, ''));
+    } else {
+      runs.push(new TextRun({ text: `[image] (${src})`, italics: true, color: '888888' }));
+    }
+  }
+  return new Paragraph({
+    children: runs.length > 0 ? runs : [new TextRun({ text: '' })],
+    alignment: mediaAlignmentForRun,
+    spacing: { before: 160, after: 160 },
+  });
+}
+
+/** #734 — Split an inline token list on line breaks (`softbreak`/`hardbreak`) when
+ *  at least one line is a standalone image and at least one line is non-image text. */
+function splitInlineImageSegments(
+  children: Token[],
+): Array<{ kind: 'text' | 'image'; tokens: Token[] }> | null {
+  const lines: Token[][] = [];
+  let cur: Token[] = [];
+  for (const ch of children) {
+    if (ch.type === 'softbreak' || ch.type === 'hardbreak') {
+      if (cur.length > 0) lines.push(cur);
+      cur = [];
+    } else {
+      cur.push(ch);
+    }
+  }
+  if (cur.length > 0) lines.push(cur);
+  if (lines.length < 2) return null;
+
+  const hasImgLine = lines.some((l) => isStandaloneImageTokens(l));
+  if (!hasImgLine) return null;
+
+  const out: Array<{ kind: 'text' | 'image'; tokens: Token[] }> = [];
+  for (const line of lines) {
+    if (isStandaloneImageTokens(line)) {
+      out.push({ kind: 'image', tokens: line });
+    } else {
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === 'text') {
+        const br = { type: 'softbreak', tag: 'br', nesting: 0, content: '' } as Token;
+        prev.tokens.push(br, ...line);
+      } else {
+        out.push({ kind: 'text', tokens: [...line] });
+      }
+    }
+  }
+  return out;
+}
+
+/** Check if an inline token's children consist of only a single image (possibly wrapped in a link or HTML `<img>`). */
 function isImageOnlyParagraph(inline: Token): boolean {
   if (!inline.children) return false;
-  const nonWhitespace = inline.children.filter(
-    c => !(c.type === 'text' && !c.content.trim()) && c.type !== 'softbreak'
-  );
-  if (nonWhitespace.length === 1 && nonWhitespace[0].type === 'image') return true;
-  // Link wrapping an image: link_open → image → link_close
-  if (nonWhitespace.length === 3
-    && nonWhitespace[0].type === 'link_open'
-    && nonWhitespace[1].type === 'image'
-    && nonWhitespace[2].type === 'link_close') return true;
-  return false;
+  return isStandaloneImageTokens(inline.children);
 }
 
 /**
@@ -872,6 +1068,115 @@ function buildTable(inner: Token[]): Table | null {
           });
         }),
       })
+  );
+
+  return new Table({
+    rows: docxRows,
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    borders: {
+      top: { style: BorderStyle.SINGLE, size: 4, color: 'E6E2D8' },
+      bottom: { style: BorderStyle.SINGLE, size: 4, color: 'E6E2D8' },
+      left: { style: BorderStyle.SINGLE, size: 4, color: 'E6E2D8' },
+      right: { style: BorderStyle.SINGLE, size: 4, color: 'E6E2D8' },
+      insideHorizontal: { style: BorderStyle.SINGLE, size: 4, color: 'E6E2D8' },
+      insideVertical: { style: BorderStyle.SINGLE, size: 4, color: 'E6E2D8' },
+    },
+  });
+}
+
+/** #715 — Heuristic check for an indented Markdown pipe table that CommonMark
+ *  turned into a `code_block` token. */
+function looksLikeMarkdownPipeTable(text: string): boolean {
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2) return false;
+  const header = lines[0];
+  const delim = lines[1];
+  if (!header.includes('|') || !delim.includes('|')) return false;
+  return /^\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)+\|?$/.test(delim);
+}
+
+/** #715 — Decode basic HTML entities for HTML table cell text. */
+function decodeBasicHtmlEntities(s: string): string {
+  return s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+}
+
+/** #715 — Parse a raw HTML `<table>` block into a Word `Table` (supports `<tr>`,
+ *  `<th>`, `<td>`, `colspan`, `rowspan`, and `<br>` line breaks). */
+function buildHtmlTable(html: string): Table | null {
+  const rowMatches = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi);
+  if (!rowMatches || rowMatches.length === 0) return null;
+
+  interface ParsedHtmlCell {
+    text: string;
+    isHeader: boolean;
+    colSpan: number;
+    rowSpan: number;
+  }
+  const rows: { cells: ParsedHtmlCell[]; isHeaderRow: boolean }[] = [];
+
+  for (const rowHtml of rowMatches) {
+    const cellRe = /<(t[hd])\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+    const cells: ParsedHtmlCell[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = cellRe.exec(rowHtml)) !== null) {
+      const tag = m[1].toLowerCase();
+      const attrs = m[2] || '';
+      const inner = m[3] || '';
+      const colSpanMatch = /\bcolspan\s*=\s*["']?(\d+)/i.exec(attrs);
+      const rowSpanMatch = /\browspan\s*=\s*["']?(\d+)/i.exec(attrs);
+      const colSpan = colSpanMatch ? Math.max(1, parseInt(colSpanMatch[1], 10)) : 1;
+      const rowSpan = rowSpanMatch ? Math.max(1, parseInt(rowSpanMatch[1], 10)) : 1;
+      const text = decodeBasicHtmlEntities(
+        inner
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<\/p>\s*<p\b[^>]*>/gi, '\n')
+          .replace(/<[^>]+>/g, ''),
+      ).trim();
+      cells.push({ text, isHeader: tag === 'th', colSpan, rowSpan });
+    }
+    if (cells.length > 0) {
+      rows.push({ cells, isHeaderRow: cells.every((c) => c.isHeader) });
+    }
+  }
+
+  if (rows.length === 0) return null;
+
+  const docxRows = rows.map(
+    (row) =>
+      new TableRow({
+        tableHeader: row.isHeaderRow,
+        children: row.cells.map((cell) => {
+          const lines = cell.text ? cell.text.split('\n') : [''];
+          const children = lines.map(
+            (line) =>
+              new Paragraph({
+                alignment: AlignmentType.LEFT,
+                spacing: { before: 40, after: 40 },
+                children: [new TextRun({ text: line, bold: cell.isHeader })],
+              }),
+          );
+          return new TableCell({
+            children,
+            columnSpan: cell.colSpan > 1 ? cell.colSpan : undefined,
+            rowSpan: cell.rowSpan > 1 ? cell.rowSpan : undefined,
+            shading: cell.isHeader
+              ? { type: ShadingType.SOLID, color: 'FFE7CC', fill: 'FFE7CC' }
+              : undefined,
+            margins: { top: 80, bottom: 80, left: 120, right: 120 },
+          });
+        }),
+      }),
   );
 
   return new Table({
@@ -1032,8 +1337,278 @@ function parseTemplateHeadingStyles(stylesXml: string): {
   return { headingIds, normalId: normalStyle ? normalStyle.styleId : null };
 }
 
+function ensureNumberingNamespaces(combined: string, genNumXml: string, splicedFragment: string): string {
+  const rootMatch = /<w:numbering\b([^>]*)>/.exec(combined);
+  if (!rootMatch) return combined;
+  const genRootMatch = /<w:numbering\b([^>]*)>/.exec(genNumXml);
+  const genAttrs = genRootMatch ? genRootMatch[1] : '';
+  let rootAttrs = rootMatch[1];
+
+  const usedPrefixes = new Set<string>();
+  for (const pm of splicedFragment.matchAll(/(?:<|\s)([a-zA-Z_][\w.-]*):[a-zA-Z_][\w.-]*(?:\s|=|>|\/)/g)) {
+    const prefix = pm[1];
+    if (prefix !== 'xml' && prefix !== 'xmlns') usedPrefixes.add(prefix);
+  }
+
+  const addedIgnorable: string[] = [];
+  const defaultNsByPrefix: Record<string, string> = {
+    w15: 'http://schemas.microsoft.com/office/word/2012/wordml',
+    w14: 'http://schemas.microsoft.com/office/word/2010/wordml',
+    w16cid: 'http://schemas.microsoft.com/office/word/2016/wordml/cid',
+  };
+
+  for (const prefix of usedPrefixes) {
+    const declRe = new RegExp(`\\bxmlns:${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=`);
+    if (declRe.test(rootAttrs)) continue;
+    const genDeclRe = new RegExp(`\\bxmlns:${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}="([^"]+)"`);
+    const genDecl = genDeclRe.exec(genAttrs);
+    const uri = genDecl ? genDecl[1] : defaultNsByPrefix[prefix];
+    if (!uri) continue;
+    rootAttrs += ` xmlns:${prefix}="${uri}"`;
+    if (/^w1[456]/.test(prefix)) addedIgnorable.push(prefix);
+  }
+
+  if (addedIgnorable.length > 0 && /\bmc:Ignorable="([^"]*)"/.test(rootAttrs)) {
+    rootAttrs = rootAttrs.replace(/\bmc:Ignorable="([^"]*)"/, (_m, existing: string) => {
+      const tokens = existing.split(/\s+/).filter(Boolean);
+      for (const p of addedIgnorable) {
+        if (!tokens.includes(p)) tokens.push(p);
+      }
+      return `mc:Ignorable="${tokens.join(' ')}"`;
+    });
+  }
+
+  if (rootAttrs === rootMatch[1]) return combined;
+  return combined.replace(rootMatch[0], `<w:numbering${rootAttrs}>`);
+}
+
 /**
- * #603 — Merge `word/numbering.xml` from the reference template with the
+ * #779 — Normalize split multilevel heading numbering inside a custom `.docx`
+ * reference template.
+ *
+ * WPS Office / Word templates commonly end up with Heading 1, Heading 2, and
+ * Heading 3 each pointing at a *separate* `<w:numId>` (e.g. H1→numId=1,
+ * H2→numId=2, H3→numId=3 with ilvl=0) even though every underlying
+ * `<w:abstractNum>` is a multilevel decimal outline (`%1.`, `%1.%2.`,
+ * `%1.%2.%3.`). Per ECMA-376 §17.9, separate `numId`s maintain independent
+ * counters, so H2 never resets under H1 #2/#3 (`1.4.`, `1.5.`, `1.6.`) and H3
+ * degrades to `1., 2., 3., ...`.
+ *
+ * When >=2 heading styles use split multilevel `numId`s (or mismatched `ilvl`),
+ * unify them onto the primary heading's multilevel `numId` at `ilvl = level-1`
+ * and relink `<w:pStyle>` cleanly in `word/numbering.xml`. Templates that
+ * already share a single `numId` with matching `ilvl` are untouched.
+ */
+function normalizeTemplateHeadingNumbering(
+  stylesXml: string,
+  numberingXml: string,
+  headingIds: Record<number, string | null>,
+): { stylesXml: string; numberingXml: string } {
+  const numToAbstract = new Map<string, string>();
+  for (const m of numberingXml.matchAll(/<w:num\b[^>]*\bw:numId="(\d+)"[^>]*>([\s\S]*?)<\/w:num>/g)) {
+    const absM = /<w:abstractNumId\b[^>]*\bw:val="(\d+)"/.exec(m[2]);
+    if (absM) numToAbstract.set(m[1], absM[1]);
+  }
+
+  interface ParsedLvl {
+    ilvl: number;
+    numFmt: string;
+    lvlText: string;
+    pStyle: string | null;
+  }
+  interface ParsedAbstract {
+    abstractNumId: string;
+    multiLevelType: string;
+    levels: Map<number, ParsedLvl>;
+  }
+
+  const abstracts = new Map<string, ParsedAbstract>();
+  for (const m of numberingXml.matchAll(
+    /<w:abstractNum\b[^>]*\bw:abstractNumId="(\d+)"[^>]*>([\s\S]*?)<\/w:abstractNum>/g,
+  )) {
+    const abstractNumId = m[1];
+    const body = m[2];
+    const mltM = /<w:multiLevelType\b[^>]*\bw:val="([^"]+)"/.exec(body);
+    const levels = new Map<number, ParsedLvl>();
+    for (const lm of body.matchAll(/<w:lvl\b[^>]*\bw:ilvl="(\d+)"[^>]*>([\s\S]*?)<\/w:lvl>/g)) {
+      const ilvl = Number(lm[1]);
+      const lbody = lm[2];
+      const fmtM = /<w:numFmt\b[^>]*\bw:val="([^"]+)"/.exec(lbody);
+      const txtM = /<w:lvlText\b[^>]*\bw:val="([^"]*)"/.exec(lbody);
+      const psM = /<w:pStyle\b[^>]*\bw:val="([^"]+)"/.exec(lbody);
+      levels.set(ilvl, {
+        ilvl,
+        numFmt: fmtM ? fmtM[1] : '',
+        lvlText: txtM ? txtM[1] : '',
+        pStyle: psM ? psM[1] : null,
+      });
+    }
+    abstracts.set(abstractNumId, {
+      abstractNumId,
+      multiLevelType: mltM ? mltM[1] : '',
+      levels,
+    });
+  }
+
+  interface NumberedHeadingEntry {
+    level: number;
+    styleId: string;
+    numId: string;
+    ilvl: number;
+    abstractNumId: string;
+  }
+
+  const entries: NumberedHeadingEntry[] = [];
+  for (let level = 1; level <= 6; level++) {
+    const sid = headingIds[level];
+    if (!sid) continue;
+    const escapedSid = sid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const sm = new RegExp(
+      `<w:style\\b[^>]*\\bw:styleId="${escapedSid}"[^>]*>([\\s\\S]*?)<\\/w:style>`,
+    ).exec(stylesXml);
+    if (!sm) continue;
+    const styleBody = sm[1];
+    const numPrM = /<w:numPr\b[^>]*>([\s\S]*?)<\/w:numPr>/.exec(styleBody);
+    let numId: string | null = null;
+    let ilvl = 0;
+    if (numPrM) {
+      const nidM = /<w:numId\b[^>]*\bw:val="(\d+)"/.exec(numPrM[1]);
+      if (nidM) {
+        if (nidM[1] === '0') continue; // explicitly disabled
+        numId = nidM[1];
+      }
+      const ilvlM = /<w:ilvl\b[^>]*\bw:val="(\d+)"/.exec(numPrM[1]);
+      if (ilvlM) ilvl = Number(ilvlM[1]);
+    }
+    if (!numId) {
+      // Fallback: linked only via `<w:pStyle w:val="..."/>` in numbering.xml.
+      for (const [nid, absId] of numToAbstract.entries()) {
+        const abs = abstracts.get(absId);
+        if (!abs) continue;
+        for (const lvl of abs.levels.values()) {
+          if (lvl.pStyle === sid) {
+            numId = nid;
+            ilvl = lvl.ilvl;
+            break;
+          }
+        }
+        if (numId) break;
+      }
+    }
+    if (!numId) continue;
+    const abstractNumId = numToAbstract.get(numId);
+    if (!abstractNumId || !abstracts.has(abstractNumId)) continue;
+    entries.push({ level, styleId: sid, numId, ilvl, abstractNumId });
+  }
+
+  if (entries.length < 2) {
+    return { stylesXml, numberingXml };
+  }
+
+  const isMultilevelAbstract = (abs: ParsedAbstract): boolean =>
+    abs.multiLevelType === 'multilevel' ||
+    abs.multiLevelType === 'hybridMultilevel' ||
+    abs.levels.size >= 2;
+  const isNumberedFmt = (fmt: string): boolean => fmt !== '' && fmt !== 'bullet' && fmt !== 'none';
+
+  const primary = entries.find((e) => {
+    const abs = abstracts.get(e.abstractNumId);
+    if (!abs || !isMultilevelAbstract(abs)) return false;
+    const lvl = abs.levels.get(e.level - 1);
+    return Boolean(lvl && isNumberedFmt(lvl.numFmt));
+  });
+  if (!primary) return { stylesXml, numberingXml };
+
+  const primaryAbs = abstracts.get(primary.abstractNumId)!;
+  const toUnify = entries.filter((e) => {
+    if (e.level <= primary.level) return false;
+    const targetIlvl = e.level - 1;
+    const alreadyAligned = e.numId === primary.numId && e.ilvl === targetIlvl;
+    if (alreadyAligned) return false;
+    const targetLvl = primaryAbs.levels.get(targetIlvl);
+    if (!targetLvl || !isNumberedFmt(targetLvl.numFmt)) return false;
+    const ownAbs = abstracts.get(e.abstractNumId);
+    const ownLvl = ownAbs?.levels.get(e.ilvl);
+    if (ownLvl && !isNumberedFmt(ownLvl.numFmt)) return false;
+    if (e.numId !== primary.numId) {
+      const looksSplitMultilevel =
+        Boolean(ownAbs && isMultilevelAbstract(ownAbs)) ||
+        e.ilvl !== targetIlvl ||
+        Boolean(ownLvl && ownLvl.lvlText.includes('%1'));
+      if (!looksSplitMultilevel) return false;
+    }
+    return true;
+  });
+
+  if (toUnify.length === 0) {
+    return { stylesXml, numberingXml };
+  }
+
+  let nextStyles = stylesXml;
+  let nextNumbering = numberingXml;
+
+  for (const e of toUnify) {
+    const targetIlvl = e.level - 1;
+    const escapedSid = e.styleId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const newNumPr = `<w:numPr><w:ilvl w:val="${targetIlvl}"/><w:numId w:val="${primary.numId}"/></w:numPr>`;
+
+    nextStyles = nextStyles.replace(
+      new RegExp(`(<w:style\\b[^>]*\\bw:styleId="${escapedSid}"[^>]*>)([\\s\\S]*?)(<\\/w:style>)`),
+      (_full, open: string, body: string, close: string) => {
+        if (/<w:numPr\b[\s\S]*?<\/w:numPr>/.test(body)) {
+          return `${open}${body.replace(/<w:numPr\b[\s\S]*?<\/w:numPr>/, newNumPr)}${close}`;
+        }
+        if (/<w:pPr\b[^>]*>/.test(body)) {
+          return `${open}${body.replace(/<w:pPr\b[^>]*>/, (m) => `${m}${newNumPr}`)}${close}`;
+        }
+        return `${open}${body}<w:pPr>${newNumPr}</w:pPr>${close}`;
+      },
+    );
+
+    // Strip stale `<w:pStyle w:val="..."/>` links to this style from every other abstractNum.
+    const stalePStyleRe = new RegExp(`<w:pStyle\\b[^>]*\\bw:val="${escapedSid}"\\s*/>`, 'g');
+    nextNumbering = nextNumbering.replace(
+      /<w:abstractNum\b([^>]*)>([\s\S]*?)<\/w:abstractNum>/g,
+      (block, attrs: string, body: string) => {
+        const idM = /\bw:abstractNumId="(\d+)"/.exec(attrs);
+        if (!idM) return block;
+        if (idM[1] !== primary.abstractNumId) {
+          return `<w:abstractNum${attrs}>${body.replace(stalePStyleRe, '')}</w:abstractNum>`;
+        }
+        // In the primary abstractNum, remove stale links on other ilvls and attach
+        // `<w:pStyle w:val="..."/>` onto `<w:lvl w:ilvl="${targetIlvl}">` in valid CT_Lvl order.
+        const updatedBody = body.replace(
+          /<w:lvl\b([^>]*)>([\s\S]*?)<\/w:lvl>/g,
+          (lvlBlock, lvlAttrs: string, lvlBody: string) => {
+            const ilvlM = /\bw:ilvl="(\d+)"/.exec(lvlAttrs);
+            if (!ilvlM) return lvlBlock;
+            const curIlvl = Number(ilvlM[1]);
+            if (curIlvl !== targetIlvl) {
+              return `<w:lvl${lvlAttrs}>${lvlBody.replace(stalePStyleRe, '')}</w:lvl>`;
+            }
+            const cleanAttrs = lvlAttrs.replace(/\bw:tentative="1"/g, 'w:tentative="0"');
+            let cleanBody = lvlBody.replace(/<w:pStyle\b[^>]*\/>/g, '');
+            const pStyleTag = `<w:pStyle w:val="${escapeXmlText(e.styleId)}"/>`;
+            if (/<w:lvlText\b/.test(cleanBody)) {
+              cleanBody = cleanBody.replace(/<w:lvlText\b/, `${pStyleTag}<w:lvlText`);
+            } else if (/<w:numFmt\b[^>]*\/>/.test(cleanBody)) {
+              cleanBody = cleanBody.replace(/<w:numFmt\b[^>]*\/>/, (m) => `${m}${pStyleTag}`);
+            } else {
+              cleanBody = `${pStyleTag}${cleanBody}`;
+            }
+            return `<w:lvl${cleanAttrs}>${cleanBody}</w:lvl>`;
+          },
+        );
+        return `<w:abstractNum${attrs}>${updatedBody}</w:abstractNum>`;
+      },
+    );
+  }
+
+  return { stylesXml: nextStyles, numberingXml: nextNumbering };
+}
+
+/**
+ * #603 / #779 — Merge `word/numbering.xml` from the reference template with the
  * generated document's list numbering so heading multilevel numbering defined
  * in `template['word/styles.xml']` (`<w:numId w:val="1"/>` etc.) keeps working
  * without colliding with `docx` library's bullet/ordered list `numId`s.
@@ -1059,6 +1634,7 @@ function mergeNumberingWithTemplate(
 
     const absBlocks = genNumXml.match(/<w:abstractNum\b[\s\S]*?<\/w:abstractNum>/g) ?? [];
     const numBlocks = genNumXml.match(/<w:num\b[\s\S]*?<\/w:num>/g) ?? [];
+    const splicedFragment = absBlocks.join('') + numBlocks.join('');
 
     let combined = tplNumXml;
     if (absBlocks.length > 0) {
@@ -1079,6 +1655,11 @@ function mergeNumberingWithTemplate(
     if (numBlocks.length > 0) {
       combined = combined.replace('</w:numbering>', `${numBlocks.join('')}</w:numbering>`);
     }
+    // #779 — Ensure any XML namespace prefixes used in spliced `docx` numbering
+    // blocks (notably `w15:restartNumberingAfterBreak` / `w15:tentative`) are
+    // declared on the template's `<w:numbering>` root so strict OOXML parsers
+    // never reject the merged numbering part.
+    combined = ensureNumberingNamespaces(combined, genNumXml, splicedFragment);
     merged['word/numbering.xml'] = strToU8(combined);
 
     let docXml = strFromU8(merged['word/document.xml']);
@@ -1191,12 +1772,22 @@ async function applyDocxReference(blob: Blob, reference: Uint8Array): Promise<Bl
     mergeNumberingWithTemplate(merged, template['word/numbering.xml']);
   }
 
-  // #603 — Remap `<w:pStyle w:val="Heading1..6"/>` to the reference template's
-  // real heading `styleId`s, or inject `<w:outlineLvl w:val="N-1"/>` when the
-  // template omits a style for that heading level so Word/WPS Navigation Pane
-  // and TOC still recognize every heading level.
+  // #603 / #779 — Parse template heading styles, unify split multilevel heading
+  // numbering lists (`numId`s) when WPS/Word templates assign separate `numId`s
+  // to Heading 1/2/3, and remap `<w:pStyle w:val="Heading1..6"/>` to the
+  // reference template's real heading `styleId`s (or inject `<w:outlineLvl>`).
+  const { headingIds, normalId } = parseTemplateHeadingStyles(strFromU8(template['word/styles.xml']));
+  if (merged['word/styles.xml'] && merged['word/numbering.xml']) {
+    const normalized = normalizeTemplateHeadingNumbering(
+      strFromU8(merged['word/styles.xml']),
+      strFromU8(merged['word/numbering.xml']),
+      headingIds,
+    );
+    merged['word/styles.xml'] = strToU8(normalized.stylesXml);
+    merged['word/numbering.xml'] = strToU8(normalized.numberingXml);
+  }
+
   if (merged['word/document.xml']) {
-    const { headingIds, normalId } = parseTemplateHeadingStyles(strFromU8(template['word/styles.xml']));
     let docXml = strFromU8(merged['word/document.xml']);
     docXml = docXml.replace(/<w:pStyle\s+w:val="Heading([1-6])"\s*\/>/g, (_match, lvlStr) => {
       const lvl = Number(lvlStr);
@@ -1212,9 +1803,24 @@ async function applyDocxReference(blob: Blob, reference: Uint8Array): Promise<Bl
     merged['word/document.xml'] = strToU8(docXml);
   }
 
-  return new Blob([zipSync(merged, { level: 6 })], {
+  return new Blob([zipDocxArchive(merged) as BlobPart], {
     type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   });
+}
+
+/**
+ * #735 — Pack DOCX entries with STORE (`level: 0`) for already-compressed
+ * media assets (`word/media/*`) and DEFLATE (`level: 6`) for XML/rels.
+ * Re-deflating hundreds of MB of PNG/JPG images synchronously on the UI thread
+ * freezes WebView2 and spikes memory past OOM limits.
+ */
+function zipDocxArchive(entries: Record<string, Uint8Array>): Uint8Array {
+  const weighted: Record<string, [Uint8Array, { level: 0 | 6 }]> = {};
+  for (const [name, data] of Object.entries(entries)) {
+    const isMedia = name.startsWith('word/media/');
+    weighted[name] = [data, { level: isMedia ? 0 : 6 }];
+  }
+  return zipSync(weighted);
 }
 
 /**
@@ -1277,9 +1883,67 @@ async function postProcessDocxPackage(
     archive['word/document.xml'] = strToU8(docXml);
   }
 
-  return new Blob([zipSync(archive, { level: 6 })], {
+  return new Blob([zipDocxArchive(archive) as BlobPart], {
     type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   });
+}
+
+const DOCX_HEADING_NUM_PREFIX = /^(?:[1-9]\d{0,2}\.[ \t]+|[1-9]\d{0,2}(?:\.[1-9]\d{0,2})+\.?[ \t]+)/;
+
+/**
+ * #690 — Detect which heading levels (1..6) in a custom `.docx` reference
+ * template already carry Word automatic numbering (`<w:numPr>` on the style
+ * or `<w:pStyle w:val="..."/>` in `word/numbering.xml`) so we strip literal
+ * `autoNumberHeadings` prefixes and never emit duplicate heading numbers.
+ */
+function detectTemplateNumberedHeadingLevels(referenceBytes: Uint8Array): Set<number> {
+  const numbered = new Set<number>();
+  try {
+    const tplFiles = unzipSync(referenceBytes);
+    const stylesBytes = tplFiles['word/styles.xml'];
+    if (!stylesBytes) return numbered;
+    const stylesXml = strFromU8(stylesBytes);
+    const { headingIds } = parseTemplateHeadingStyles(stylesXml);
+    const numberingXml = tplFiles['word/numbering.xml'] ? strFromU8(tplFiles['word/numbering.xml']) : '';
+
+    for (let level = 1; level <= 6; level++) {
+      const sid = headingIds[level];
+      if (!sid) continue;
+      const escapedSid = sid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const styleRe = new RegExp(`<w:style\\b[^>]*\\bw:styleId="${escapedSid}"[^>]*>([\\s\\S]*?)<\\/w:style>`);
+      const sm = styleRe.exec(stylesXml);
+      const explicitDisabled = sm ? /<w:numId\b[^>]*\bw:val="0"/.test(sm[1]) : false;
+      const hasStyleNumPr = sm ? /<w:numPr\b/.test(sm[1]) && !explicitDisabled : false;
+      const linkedInNumbering =
+        !explicitDisabled && numberingXml
+          ? new RegExp(`<w:pStyle\\b[^>]*\\bw:val="${escapedSid}"`).test(numberingXml)
+          : false;
+      if (hasStyleNumPr || linkedInNumbering) {
+        numbered.add(level);
+      }
+    }
+  } catch {
+    /* ignore malformed template zip; applyDocxReference handles errors */
+  }
+  return numbered;
+}
+
+function stripHeadingNumberPrefixFromInline(inline: Token | undefined): void {
+  if (!inline) return;
+  if (inline.content) {
+    inline.content = inline.content.replace(DOCX_HEADING_NUM_PREFIX, '');
+  }
+  if (inline.children) {
+    for (const ch of inline.children) {
+      if (ch.type === 'text' && ch.content) {
+        const next = ch.content.replace(DOCX_HEADING_NUM_PREFIX, '');
+        if (next !== ch.content) {
+          ch.content = next;
+        }
+        break;
+      }
+    }
+  }
 }
 
 export async function markdownToDocxBlob(
@@ -1300,6 +1964,8 @@ export async function markdownToDocxBlob(
   isMergedBook?: boolean,
   /** #624 — alignment for images, diagrams, and display math blocks (`left` | `center` | `right`). */
   mediaAlign: 'left' | 'center' | 'right' = 'center',
+  /** #691 — apply 2-CJK-char first-line indent to body paragraphs. */
+  firstLineIndent = false,
 ): Promise<Blob> {
   srcImages.clear();
   nextOrderedListInstance = 0;
@@ -1311,6 +1977,14 @@ export async function markdownToDocxBlob(
       : mediaAlign === 'right'
         ? AlignmentType.RIGHT
         : AlignmentType.CENTER;
+  const tpl = resolveDocxTemplate(preset, source ?? '', _title, {
+    preferFallbackTitle: Boolean(isMergedBook),
+  });
+  firstLineIndentTwipsForRun = firstLineIndent ? Math.round((tpl.fontSizePt || 11) * 20 * 2) : 0;
+  const hasReference = Boolean(referenceDocx && referenceDocx.length > 0);
+  numberedHeadingLevelsForRun = hasReference && referenceDocx
+    ? detectTemplateNumberedHeadingLevels(referenceDocx)
+    : new Set<number>();
   // Apply the same leniency preprocessors the HTML render path uses (malformed
   // table delimiters, list re-indent, inline-HTML blocks) so DOCX export
   // doesn't silently drop tables/lists the preview shows correctly.
@@ -1318,14 +1992,10 @@ export async function markdownToDocxBlob(
   const tokens = md.parse(preprocessMarkdown(cleanedSource), {});
   const imageRoot = extractImageRoot(source || '');
   await prefetchImages(tokens, imageRoot, filePath);
-  const hasReference = Boolean(referenceDocx && referenceDocx.length > 0);
   const tocHeadings: CollectedDocxHeading[] = [];
   const blocks = await buildBody(tokens, imageRoot, filePath, tocHeadings, hasReference);
   if (blocks.length === 0) blocks.push(new Paragraph({ alignment: AlignmentType.LEFT, text: '' }));
 
-  const tpl = resolveDocxTemplate(preset, source ?? '', _title, {
-    preferFallbackTitle: Boolean(isMergedBook),
-  });
   const headerText = renderHeaderText(tpl);
   const showCover = tpl.cover || Boolean(isMergedBook);
 
@@ -1432,7 +2102,14 @@ export async function markdownToDocxBlob(
     ],
   });
 
-  const rawGenerated = await Packer.toBlob(doc);
-  const generated = await postProcessDocxPackage(rawGenerated, wantToc, tocHeadings);
-  return referenceDocx ? applyDocxReference(generated, referenceDocx) : generated;
+  try {
+    const rawGenerated = await Packer.toBlob(doc);
+    // #735 — Release cached image buffers before unzip/rezip post-processing so
+    // GC can reclaim hundreds of MB on image-heavy documents.
+    srcImages.clear();
+    const generated = await postProcessDocxPackage(rawGenerated, wantToc, tocHeadings);
+    return referenceDocx ? applyDocxReference(generated, referenceDocx) : generated;
+  } finally {
+    srcImages.clear();
+  }
 }

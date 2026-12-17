@@ -182,10 +182,12 @@ export const KEY_ACTIONS: KeyActionDef[] = [
   // replace field. Ctrl+H is browser History inside WebView2 — release builds
   // turn the browser accelerators off (runner.rs), which is what frees it.
   { id: 'editor.find', label: 'Find…', category: 'edit', defaults: ['Mod+F'] },
+  { id: 'editor.findNext', label: 'Find Next', category: 'edit', defaults: ['F3'] },
+  { id: 'editor.findPrev', label: 'Find Previous', category: 'edit', defaults: ['Shift+F3'] },
   { id: 'editor.replace', label: 'Replace…', category: 'edit', defaults: ['Mod+H'], platforms: ['windows', 'linux'] },
   // ⌘H hides the app on a Mac; ⌥⌘F is where Mac editors keep Replace.
   { id: 'editor.replace', label: 'Replace…', category: 'edit', defaults: ['Mod+Alt+F'], platforms: ['mac'] },
-  { id: 'editor.caseCycle', label: 'Cycle Case of Selection', category: 'edit', defaults: ['Shift+F3'] },
+  { id: 'editor.caseCycle', label: 'Cycle Case of Selection', category: 'edit', defaults: [] },
   // ---- Typora-style selection commands (B4) ----
   // Each one works in all three editors (lib/editor-commands.ts decides the
   // range; Editor.vue applies it). Bound by default only where the chord was
@@ -217,7 +219,8 @@ export const KEY_ACTIONS: KeyActionDef[] = [
   // commands ship unbound and the Typora / Word preset hands them the keys.
   { id: 'heading.promote', label: 'Increase Heading Level', category: 'paragraph', defaults: [] },
   { id: 'heading.demote', label: 'Decrease Heading Level', category: 'paragraph', defaults: [] },
-  { id: 'heading.paragraph', label: 'Convert to Paragraph', category: 'paragraph', defaults: [] },
+  // #848 — paragraph gets the Alt+0 companion to Mod+1…6 headings.
+  { id: 'heading.paragraph', label: 'Convert to Paragraph', category: 'paragraph', defaults: ['Mod+Alt+0'] },
   { id: 'heading.autoNumber', label: 'Auto-Number Headings', category: 'paragraph', defaults: [] },
   { id: 'fmt.ol', label: 'Numbered List', category: 'paragraph', defaults: ['Mod+Alt+7'] },
   { id: 'fmt.ul', label: 'Bulleted List', category: 'paragraph', defaults: ['Mod+Alt+8'] },
@@ -268,6 +271,19 @@ export const KEY_ACTIONS: KeyActionDef[] = [
   { id: 'view.slideshow', label: 'Slideshow', category: 'view', defaults: ['Mod+Alt+P'] },
   { id: 'view.toggleFileTree', label: 'Toggle File Tree', category: 'view', defaults: ['Mod+B'] },
   { id: 'view.toggleRightSidebar', label: 'Toggle Right Sidebar', category: 'view', defaults: ['Mod+Alt+B'] },
+  // #856 — Alt+1…0 pick one of the visible right-sidebar panes in the order
+  // they are drawn (first ten). The sidebar wins this row; headings stay on
+  // Mod+1…6 and Convert to Paragraph on Mod+Alt+0.
+  { id: 'rs.pane1', label: 'Right Sidebar Pane 1', category: 'view', defaults: ['Alt+1'] },
+  { id: 'rs.pane2', label: 'Right Sidebar Pane 2', category: 'view', defaults: ['Alt+2'] },
+  { id: 'rs.pane3', label: 'Right Sidebar Pane 3', category: 'view', defaults: ['Alt+3'] },
+  { id: 'rs.pane4', label: 'Right Sidebar Pane 4', category: 'view', defaults: ['Alt+4'] },
+  { id: 'rs.pane5', label: 'Right Sidebar Pane 5', category: 'view', defaults: ['Alt+5'] },
+  { id: 'rs.pane6', label: 'Right Sidebar Pane 6', category: 'view', defaults: ['Alt+6'] },
+  { id: 'rs.pane7', label: 'Right Sidebar Pane 7', category: 'view', defaults: ['Alt+7'] },
+  { id: 'rs.pane8', label: 'Right Sidebar Pane 8', category: 'view', defaults: ['Alt+8'] },
+  { id: 'rs.pane9', label: 'Right Sidebar Pane 9', category: 'view', defaults: ['Alt+9'] },
+  { id: 'rs.pane10', label: 'Right Sidebar Pane 10', category: 'view', defaults: ['Alt+0'] },
   { id: 'view.toggleOutline', label: 'Toggle Outline', category: 'view', defaults: ['Mod+Shift+O'] },
   { id: 'view.toggleInspector', label: 'Toggle Properties Inspector', category: 'view', defaults: ['Mod+Shift+I'] },
   // Folding. The chords mirror CodeMirror's own fold keymap so the muscle
@@ -664,6 +680,30 @@ export function writerPresetActive(
 }
 
 /**
+ * #692 — VS Code-style shortcut preset:
+ * - `Ctrl/Cmd+Shift+P` opens the Command Palette (instead of cycling view mode)
+ * - `Ctrl/Cmd+B` toggles Bold (instead of toggling the file tree)
+ * - `Ctrl/Cmd+Shift+B` toggles the File Tree
+ * - `Ctrl/Cmd+Alt+P` cycles Edit / Split / Preview view mode
+ */
+export const VSCODE_PRESET: Record<string, KeyCombo> = {
+  'palette.open': 'Mod+Shift+P',
+  'view.cycleView': 'Mod+Alt+P',
+  'fmt.bold': 'Mod+B',
+  'view.toggleFileTree': 'Mod+Shift+B',
+};
+
+/** True when all bindings of the VS Code preset are active. */
+export function vscodePresetActive(
+  overrides: KeyOverrides = {},
+): boolean {
+  return Object.entries(VSCODE_PRESET).every(([id, combo]) => {
+    const now = combosFor(id, overrides);
+    return now.length === 1 && now[0] === normalizeCombo(combo);
+  });
+}
+
+/**
  * The "Typora / Word" preset — a tester's full remap (bug/B4, section 八,
  * 28 changes), offered as one click rather than shipped as the defaults:
  *
@@ -826,8 +866,9 @@ export function filterKeyActions(
     alt: 'Alt', option: 'Alt', opt: 'Alt', '⌥': 'Alt',
     shift: 'Shift', '⇧': 'Shift',
   };
-  // "⌘⇧k" typed without spaces still means three parts.
-  const parts = words.flatMap((w) => w.split(/(?=[⌘⌃⌥⇧])|(?<=[⌘⌃⌥⇧])/)).filter(Boolean);
+  // "⌘⇧k" typed without spaces still means three parts. Avoid regex lookbehind
+  // so Safari 15 / macOS Monterey 12 WKWebView can parse the module (#770).
+  const parts = words.flatMap((w) => w.split(/([⌘⌃⌥⇧])/)).filter(Boolean);
   const wantMods = new Set(parts.filter((w) => MODS[w]).map((w) => MODS[w]));
   const keys = parts.filter((w) => !MODS[w]);
   if (wantMods.size && keys.length <= 1) {

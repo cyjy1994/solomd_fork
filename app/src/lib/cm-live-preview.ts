@@ -25,7 +25,7 @@ import {
 import { frozenDuringComposition, isImeSafeFlushTransaction } from './cm-ime-guard';
 import { tags as t } from '@lezer/highlight';
 import { isDragging, isDragEndTransaction } from './cm-drag-aware';
-import { bulletDeco, hrDeco, listItemHasTask, type MdSyntaxNode } from './cm-live-render';
+import { bulletDecoForDepth, hrDeco, listItemHasTask, type MdSyntaxNode } from './cm-live-render';
 import { hljsFallbackExtension } from './cm-hljs-fallback';
 
 // Marker node names (from @lezer/markdown) we want to hide off-line.
@@ -77,7 +77,8 @@ const makeLiveMarkdownPlugin = (showMarkers: boolean, hideActiveLineMarkers = fa
       }
       // Skip marker-toggle rebuilds during pointer drag-selection — see
       // cm-drag-aware.ts for the Windows WebView2 pointer-capture reason.
-      const dragEnded = update.transactions.some(isDragEndTransaction);
+      const dragEnded =
+        !hideActiveLineMarkers && !showMarkers && update.transactions.some(isDragEndTransaction);
       const imeFlush = update.transactions.some(isImeSafeFlushTransaction);
       if (update.docChanged || update.viewportChanged || dragEnded || imeFlush) {
         this.decorations = this.build(update.view);
@@ -85,6 +86,15 @@ const makeLiveMarkdownPlugin = (showMarkers: boolean, hideActiveLineMarkers = fa
       }
       if (!showMarkers && update.selectionSet && !isDragging(update.state)) {
         if (hideActiveLineMarkers) {
+          return;
+        }
+        const prevSel = update.startState.selection.main;
+        const nextSel = update.state.selection.main;
+        const prevFromLine = update.startState.doc.lineAt(prevSel.from).number;
+        const prevToLine = update.startState.doc.lineAt(prevSel.to).number;
+        const nextFromLine = update.state.doc.lineAt(nextSel.from).number;
+        const nextToLine = update.state.doc.lineAt(nextSel.to).number;
+        if (prevFromLine === nextFromLine && prevToLine === nextToLine && prevSel.empty === nextSel.empty) {
           return;
         }
         this.decorations = this.build(update.view);
@@ -149,7 +159,11 @@ const makeLiveMarkdownPlugin = (showMarkers: boolean, hideActiveLineMarkers = fa
                 );
                 builder.add(node.from, after === ' ' ? node.to + 1 : node.to, hideDeco);
               } else {
-                builder.add(node.from, node.to, bulletDeco);
+                let listDepth = 0;
+                for (let p = node.node.parent; p; p = p.parent) {
+                  if (p.name === 'BulletList' || p.name === 'OrderedList') listDepth++;
+                }
+                builder.add(node.from, node.to, bulletDecoForDepth(Math.max(0, listDepth - 1)));
               }
               return;
             }

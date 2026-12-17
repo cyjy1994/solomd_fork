@@ -1,6 +1,13 @@
 #[path = "commands.rs"]
 mod commands;
 
+#[path = "mdzip.rs"]
+mod mdzip;
+
+// #859 — isolated `solomd-html` protocol for standalone HTML previews.
+#[path = "html_preview.rs"]
+mod html_preview;
+
 #[path = "image_upload.rs"]
 mod image_upload;
 
@@ -47,6 +54,10 @@ mod quick_capture;
 
 #[path = "window_labels.rs"]
 mod window_labels;
+
+#[cfg(target_os = "macos")]
+#[path = "mac_chrome.rs"]
+mod mac_chrome;
 
 // v4.0 — public REST API mirroring the agent_tools surface for non-MCP
 // clients. Declared in both lib.rs and runner.rs so the binary's compile
@@ -220,6 +231,36 @@ fn save_language_preference(lang: String) -> Result<(), String> {
     std::fs::write(&path, lang.trim()).map_err(|e| e.to_string())
 }
 
+fn window_restore_mode_path() -> std::path::PathBuf {
+    let mut p = dirs_home().unwrap_or_else(std::env::temp_dir);
+    p.push(".solomd-window-restore");
+    p
+}
+
+/// #671 — User preference for restoring a window whose saved position falls
+/// partially outside the monitor work area:
+/// - `"clamp"` (default): recenter on monitor BEFORE showing (no visible jump)
+/// - `"keep"`: preserve exact last position (only recenter if completely off-screen)
+/// - `"center"`: always center on current monitor before showing
+fn read_window_restore_mode() -> String {
+    let path = window_restore_mode_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| matches!(s.as_str(), "clamp" | "keep" | "center"))
+        .unwrap_or_else(|| "clamp".to_string())
+}
+
+#[tauri::command]
+fn save_window_restore_mode(mode: String) -> Result<(), String> {
+    let m = mode.trim();
+    if !matches!(m, "clamp" | "keep" | "center") {
+        return Err(format!("invalid window restore mode: {m}"));
+    }
+    let path = window_restore_mode_path();
+    std::fs::write(&path, m).map_err(|e| e.to_string())
+}
+
 /// Pages that belong to the app itself: the bundled frontend (served from
 /// `tauri.localhost` on Windows), the dev server, and the internal schemes.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -241,9 +282,43 @@ fn is_app_url(url: &tauri::Url) -> bool {
 /// set for a main window re-created after a single-instance relaunch.
 static CLOSE_CONFIRMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// #799 — Shared StateFlags for `tauri-plugin-window-state`:
+/// - Excludes `DECORATIONS` so frameless Windows builds never resurrect a native titlebar.
+/// - Excludes `VISIBLE` so startup fits/restores geometry cleanly before revealing.
+#[cfg(desktop)]
+fn window_state_flags() -> tauri_plugin_window_state::StateFlags {
+    tauri_plugin_window_state::StateFlags::all()
+        - tauri_plugin_window_state::StateFlags::DECORATIONS
+        - tauri_plugin_window_state::StateFlags::VISIBLE
+}
+
+/// #799 — Check whether `.window-state.json` on disk already has a valid saved
+/// geometry for `"main"`, distinguishing first-launch defaults from user-saved state.
+#[cfg(desktop)]
+fn has_saved_main_window_state(app: &tauri::AppHandle) -> bool {
+    use tauri_plugin_window_state::AppHandleExt;
+    let Ok(dir) = app.path().app_config_dir() else {
+        return false;
+    };
+    let path = dir.join(app.filename());
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    window_labels::has_saved_main_window_state_in_json(&raw)
+}
+
 /// Frontend calls this once its close handling is done.
 #[tauri::command]
 fn force_close_window(window: tauri::Window) {
+    // #799 — Explicitly flush window geometry to disk while the window is still
+    // visible & mapped. Relying solely on `RunEvent::Exit` can lose the user's
+    // resized geometry on Linux/GTK/Wayland (e.g. deepin 25) once the window is
+    // already torn down.
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_window_state::AppHandleExt;
+        let _ = window.app_handle().save_window_state(window_state_flags());
+    }
     if let Ok(mut confirmed) = CLOSE_CONFIRMED.lock() {
         confirmed.push(window.label().to_string());
     }
@@ -370,6 +445,18 @@ fn set_max_button_rect(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     let _ = (x, y, w, h, scale);
 }
 
+#[tauri::command]
+async fn sync_macos_titlebar(window: tauri::WebviewWindow) -> tauri::Result<Option<f64>> {
+    #[cfg(target_os = "macos")]
+    if window_labels::is_editor_window(window.label()) {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        mac_chrome::align(&window, Some(send))?;
+        return Ok(receive.await.ok());
+    }
+    let _ = window;
+    Ok(None)
+}
+
 pub struct PendingOpen(pub Mutex<Vec<String>>);
 
 /// Command: returns all paths queued by macOS Apple Events / CLI args
@@ -386,7 +473,35 @@ fn drain_pending_opens(state: tauri::State<PendingOpen>) -> Vec<String> {
 /// further user moves/resizes are left alone.
 static MAIN_FIT_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Apply the size + position clamp + show + focus exactly once. Subsequent
+/// #799 — Size and center the main window proportionally to the active monitor's
+/// logical work area on a fresh install (when no saved `.window-state.json` exists).
+fn apply_initial_window_size(win: &tauri::WebviewWindow) {
+    if win.is_maximized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return };
+    let mon_scale = monitor.scale_factor().max(0.5);
+    let work = monitor.work_area();
+    let mon_w = (work.size.width as f64 / mon_scale).round() as i32;
+    let mon_h = (work.size.height as f64 / mon_scale).round() as i32;
+    let mon_x = (work.position.x as f64 / mon_scale).round() as i32;
+    let mon_y = (work.position.y as f64 / mon_scale).round() as i32;
+    if mon_w <= 0 || mon_h <= 0 {
+        return;
+    }
+    let (w, h) = window_labels::compute_initial_window_logical_size(mon_w, mon_h);
+    let _ = win.set_size(tauri::LogicalSize::new(w, h));
+    let new_x = mon_x + (mon_w - w as i32) / 2;
+    let new_y = (mon_y + (mon_h - h as i32) / 2).max(mon_y);
+    let _ = win.set_position(tauri::LogicalPosition::new(new_x, new_y));
+}
+
+/// Apply the size + position fit/restore + show + focus exactly once. Subsequent
 /// calls are cheap no-ops via the `MAIN_FIT_DONE` flag.
 fn fit_main_window_once(win: &tauri::WebviewWindow) {
     if MAIN_FIT_DONE
@@ -395,15 +510,102 @@ fn fit_main_window_once(win: &tauri::WebviewWindow) {
     {
         return;
     }
-    clamp_window_to_monitor(win);
-    // #633 — Ensure Windows 11 taskbar / Alt+Tab always receives WM_SETICON
-    // when revealing a frameless hidden-at-startup window.
+    #[cfg(desktop)]
+    let has_saved = has_saved_main_window_state(win.app_handle());
+    #[cfg(not(desktop))]
+    let has_saved = false;
+
+    // #633 — Ensure taskbar / Alt+Tab always receives the window icon.
     if let Some(icon) = win.app_handle().default_window_icon().cloned() {
         let _ = win.set_icon(icon);
     }
-    let _ = win.show();
-    let _ = win.unminimize();
-    let _ = win.set_focus();
+
+    // #799 — On Linux/GTK (e.g. deepin 25 / KWin / Wayland), `set_size` / `restore_state`
+    // called while the window is still hidden (`visible: false`) is frequently ignored or
+    // reset by the WM on map. Show first so the window is mapped with its true monitor
+    // scale factor, then restore saved state (or apply scaled initial defaults), and clamp
+    // once the compositor settles.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = win.show();
+        let _ = win.unminimize();
+        if has_saved {
+            use tauri_plugin_window_state::WindowExt;
+            let _ = win.restore_state(window_state_flags());
+            let app_handle = win.app_handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let app_for_main = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    if let Some(w) = app_for_main.get_webview_window(window_labels::MAIN_LABEL) {
+                        clamp_window_to_monitor(&w);
+                    }
+                });
+            });
+        } else {
+            apply_initial_window_size(win);
+        }
+        let _ = win.set_focus();
+    }
+
+    // On Windows & macOS, fit/clamp BEFORE `show()` so there is zero visible jump (#671).
+    #[cfg(not(target_os = "linux"))]
+    {
+        if has_saved {
+            clamp_window_to_monitor(win);
+        } else {
+            apply_initial_window_size(win);
+        }
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+/// #842 — Reliably restore a minimized/hidden main window and raise it to the
+/// foreground when a second instance opens a file (e.g. double-clicking a `.md`
+/// file in Linux/Deepin/Windows/macOS file managers while SoloMD is minimized).
+///
+/// `tauri_plugin_single_instance` runs its callback off the GTK main thread on
+/// Linux, and X11/Wayland window managers (e.g. Deepin `dde-kwin`, KDE KWin)
+/// can ignore off-thread or pre-map `unminimize()` / `set_focus()` calls while
+/// the window is still iconified. Running on the main thread with `show()` →
+/// `unminimize()` → GTK `deiconify()`/`present()` → `set_focus()` plus a short
+/// follow-up pass guarantees the window unminimizes and comes to the front.
+fn restore_and_focus_main_window(app: &tauri::AppHandle) {
+    fn raise_once(win: &tauri::WebviewWindow) {
+        let _ = win.show();
+        let _ = win.unminimize();
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::prelude::GtkWindowExt;
+            if let Ok(gtk_win) = win.gtk_window() {
+                gtk_win.deiconify();
+                gtk_win.present();
+            }
+        }
+        let _ = win.set_focus();
+    }
+
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_main.get_webview_window(window_labels::MAIN_LABEL) {
+            raise_once(&win);
+        }
+    });
+
+    let app_delayed = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let app_for_main = app_delayed.clone();
+        let _ = app_delayed.run_on_main_thread(move || {
+            if let Some(win) = app_for_main.get_webview_window(window_labels::MAIN_LABEL) {
+                if win.is_minimized().unwrap_or(false) || !win.is_focused().unwrap_or(true) {
+                    raise_once(&win);
+                }
+            }
+        });
+    });
 }
 
 /// Re-fit the main window into its current monitor's work area before show.
@@ -446,21 +648,26 @@ fn clamp_window_to_monitor(win: &tauri::WebviewWindow) {
     const EDGE_SLACK: i32 = 8;
 
     let Ok(Some(monitor)) = win.current_monitor() else { return; };
-    let scale = monitor.scale_factor();
+    let mon_scale = monitor.scale_factor().max(0.5);
+    let win_scale = win.scale_factor().unwrap_or(mon_scale).max(0.5);
     // #517 — clamp against `work_area` (screen minus Windows taskbar / macOS
     // dock+menubar), not the raw panel size `monitor.size()`. Against the raw
     // size a tall window whose bottom sat under the taskbar passed the clamp,
     // left its status bar and resize grip unreachable behind the taskbar, and
     // looked as if the app had forgotten the size the user set.
     let work = monitor.work_area();
-    let mon_w = (work.size.width as f64 / scale).round() as i32;
-    let mon_h = (work.size.height as f64 / scale).round() as i32;
-    let mon_x = (work.position.x as f64 / scale).round() as i32;
-    let mon_y = (work.position.y as f64 / scale).round() as i32;
+    let mon_w = (work.size.width as f64 / mon_scale).round() as i32;
+    let mon_h = (work.size.height as f64 / mon_scale).round() as i32;
+    let mon_x = (work.position.x as f64 / mon_scale).round() as i32;
+    let mon_y = (work.position.y as f64 / mon_scale).round() as i32;
 
     let Ok(outer) = win.outer_size() else { return; };
-    let cur_w = (outer.width as f64 / scale).round() as i32;
-    let cur_h = (outer.height as f64 / scale).round() as i32;
+    // #799 — Never clamp an unmapped/zero-sized window (happens on GTK before show).
+    if outer.width == 0 || outer.height == 0 {
+        return;
+    }
+    let cur_w = (outer.width as f64 / win_scale).round() as i32;
+    let cur_h = (outer.height as f64 / win_scale).round() as i32;
 
     let max_w = mon_w.max(MIN_W);
     let max_h = mon_h.max(MIN_H);
@@ -469,15 +676,31 @@ fn clamp_window_to_monitor(win: &tauri::WebviewWindow) {
     let size_clamped = new_w != cur_w || new_h != cur_h;
 
     let Ok(outer_pos) = win.outer_position() else { return; };
-    let cur_x = (outer_pos.x as f64 / scale).round() as i32;
-    let cur_y = (outer_pos.y as f64 / scale).round() as i32;
+    let cur_x = (outer_pos.x as f64 / win_scale).round() as i32;
+    let cur_y = (outer_pos.y as f64 / win_scale).round() as i32;
 
-    // Position is "off-monitor" if any edge of the window falls outside the
-    // current monitor's work area.
-    let position_invalid = cur_x < mon_x - EDGE_SLACK
-        || cur_x + new_w > mon_x + mon_w + EDGE_SLACK
-        || cur_y < mon_y - EDGE_SLACK
-        || cur_y + new_h > mon_y + mon_h + EDGE_SLACK;
+    let restore_mode = read_window_restore_mode();
+
+    // Position check depends on user preference (#671):
+    // - "center": always center on current monitor before showing.
+    // - "keep": preserve exact last position even if partially off-screen / over
+    //   taskbar; only recenter if virtually invisible (< 24px inside monitor).
+    // - "clamp" (default): recenter if any edge falls outside the work area.
+    let position_invalid = match restore_mode.as_str() {
+        "center" => true,
+        "keep" => {
+            cur_x + new_w <= mon_x + 24
+                || cur_x >= mon_x + mon_w - 24
+                || cur_y + new_h <= mon_y + 24
+                || cur_y >= mon_y + mon_h - 24
+        }
+        _ => {
+            cur_x < mon_x - EDGE_SLACK
+                || cur_x + new_w > mon_x + mon_w + EDGE_SLACK
+                || cur_y < mon_y - EDGE_SLACK
+                || cur_y + new_h > mon_y + mon_h + EDGE_SLACK
+        }
+    };
 
     if size_clamped {
         let _ = win.set_size(tauri::LogicalSize::new(new_w as u32, new_h as u32));
@@ -545,10 +768,8 @@ pub fn run_with(initial_file: Option<String>) {
                 .filter(|a| !a.is_empty() && !a.starts_with('-'))
                 .cloned()
                 .collect();
-            if let Some(win) = app.get_webview_window(window_labels::MAIN_LABEL) {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
+            if app.get_webview_window(window_labels::MAIN_LABEL).is_some() {
+                restore_and_focus_main_window(app);
                 for f in files {
                     let _ = app.emit("solomd://opened-file", f);
                 }
@@ -563,9 +784,8 @@ pub fn run_with(initial_file: Option<String>) {
             }
             let app = app.clone();
             std::thread::spawn(move || {
-                if let Some(win) = ensure_main_window(&app) {
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                if ensure_main_window(&app).is_some() {
+                    restore_and_focus_main_window(&app);
                 }
             });
         },
@@ -612,11 +832,10 @@ pub fn run_with(initial_file: Option<String>) {
             // NOT ::all(): DECORATIONS must never be restored from disk — the
             // frameless Windows build (decorations:false, unified title bar)
             // would get the native title bar resurrected by state saved from
-            // a pre-4.12 decorated install. Decorations are config-owned.
-            .with_state_flags(
-                tauri_plugin_window_state::StateFlags::all()
-                    - tauri_plugin_window_state::StateFlags::DECORATIONS,
-            )
+            // a pre-4.12 decorated install. Also exclude VISIBLE (#671) so the
+            // plugin restores size/position while hidden and `fit_main_window_once`
+            // clamps/centers BEFORE calling `win.show()` (no visible jump!).
+            .with_state_flags(window_state_flags())
             // The quick-capture box is undecorated, fixed-size and always on
             // top by design; restoring a remembered geometry would hand it a
             // stale position on the next launch.
@@ -629,16 +848,32 @@ pub fn run_with(initial_file: Option<String>) {
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
+    // #859 — Isolated origin for HTML previews: serves only in-memory content
+    // registered via `html_preview_register`, with its own CSP.
+    let builder = builder.register_uri_scheme_protocol("solomd-html", |_app, request| {
+        html_preview::respond(request.uri().path())
+    });
+
     let app = builder
         .manage(PendingOpen(Mutex::new(pending)))
         .manage(watcher::WatcherState::new())
         .manage(recipe_runner::RecipesState::new())
         .invoke_handler(tauri::generate_handler![
             commands::read_file,
+            commands::resolve_shortcut_path,
             commands::read_binary_file,
+            commands::read_binary_file_raw,
             commands::fetch_image_bytes,
             commands::write_file,
             commands::write_binary_file,
+            commands::write_binary_file_chunk_raw,
+            commands::get_temp_dir,
+            commands::cleanup_temp_dir,
+            commands::extract_textpack,
+            commands::repack_textpack,
+            mdzip::extract_mdz,
+            mdzip::update_mdz_archive,
+            mdzip::export_mdz_archive,
             commands::print_webview,
             commands::print_webview_to_pdf,
             commands::copy_file,
@@ -665,6 +900,7 @@ pub fn run_with(initial_file: Option<String>) {
             force_close_window,
             set_menu_spec,
             set_max_button_rect,
+            sync_macos_titlebar,
             save_language_preference,
             set_default::set_as_default_markdown_editor,
             convert::convert_file_to_markdown,
@@ -682,6 +918,10 @@ pub fn run_with(initial_file: Option<String>) {
             commands::update_frontmatter_property,
             commands::delete_frontmatter_property,
             commands::convert_image_format,
+            commands::read_snippets_file,
+            commands::write_snippets_file,
+            html_preview::html_preview_register,
+            html_preview::html_preview_release,
             spellcheck::spellcheck_init,
             spellcheck::spellcheck_check,
             spellcheck::spellcheck_suggest,
@@ -787,11 +1027,30 @@ pub fn run_with(initial_file: Option<String>) {
             webdav_sync::cloud_api_poll_device_auth,
             webdav_sync::cloud_api_push_workspace,
             webdav_sync::cloud_api_pull_workspace,
+            webdav_sync::sync_check_remote_updates_for_path,
+            webdav_sync::sync_get_workspace_shard_info,
+            webdav_sync::sync_mark_pending_push,
+            webdav_sync::sync_has_pending_push,
+            commands::scan_unused_assets,
+            commands::cleanup_unused_assets,
+            commands::run_code_block,
+            commands::consolidate_note_images,
             webdav_sync::sync_save_file_snapshot,
             webdav_sync::sync_list_file_versions,
             webdav_sync::sync_get_file_version_diff,
             webdav_sync::sync_restore_file_version,
             webdav_sync::sync_prune_file_versions,
+            webdav_sync::sync_get_log_dir,
+            webdav_sync::append_app_log,
+            webdav_sync::sync_export_logs_to_desktop,
+            webdav_sync::sync_list_conflicts,
+            webdav_sync::sync_diff_conflict,
+            webdav_sync::sync_resolve_conflict,
+            webdav_sync::sync_check_journal_conflict,
+            webdav_sync::sync_append_journal,
+            webdav_sync::sync_extract_remote_removals,
+            save_window_restore_mode,
+            webdav_sync::sync_ensure_snapshot_dir,
             crypto::crypto_status,
             crypto::crypto_set_passphrase,
             crypto::crypto_clear_passphrase,
@@ -871,6 +1130,10 @@ pub fn run_with(initial_file: Option<String>) {
             let _ = app_handle.emit("solomd://menu", id);
         })
         .setup(|app| {
+            webdav_sync::init_sync_app_handle(
+                app.handle(),
+                portable::app_data_dir(app.path()).ok(),
+            );
             // #428 — Reopen the last bookmarked workspace folder on macOS ahead
             // of the frontend's initial `list_dir` call so `~/Documents` and
             // other user-selected folders keep their security-scoped access.
@@ -900,15 +1163,19 @@ pub fn run_with(initial_file: Option<String>) {
                 if let Some(icon) = app.default_window_icon().cloned() {
                     let _ = win.set_icon(icon);
                 }
-                let win_clone = win.clone();
-                win.on_window_event(move |event| {
-                    if matches!(
-                        event,
-                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)
-                    ) {
-                        fit_main_window_once(&win_clone);
-                    }
-                });
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let win_clone = win.clone();
+                    win.on_window_event(move |event| match event {
+                        tauri::WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0 => {
+                            fit_main_window_once(&win_clone);
+                        }
+                        tauri::WindowEvent::Moved(_) => {
+                            fit_main_window_once(&win_clone);
+                        }
+                        _ => {}
+                    });
+                }
                 // Windows frameless chrome: Snap-Layouts hit-testing subclass.
                 #[cfg(target_os = "windows")]
                 win_chrome::install(&win, app.handle());
@@ -960,20 +1227,31 @@ pub fn run_with(initial_file: Option<String>) {
             //    keeps showing the previous app's menus until the user
             //    drags SoloMD's window.
             RunEvent::Ready => {
-                // Fallback path: when there's no saved window state for the
-                // plugin to restore (fresh install, deleted state file), no
-                // Resized/Moved event ever fires from the restore — the
-                // setup-time `on_window_event` hook would never trigger and
-                // the window would never get shown / focused. Schedule a
-                // delayed fit on a background thread; the AtomicBool guard
-                // makes it a no-op if the on_window_event hook beat us.
-                let app_handle_clone = app_handle.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    if let Some(win) = app_handle_clone.get_webview_window("main") {
-                        fit_main_window_once(&win);
-                    }
-                });
+                // #799 — On Linux/GTK, reveal & restore cleanly on the main thread once
+                // the run loop is ready (avoids premature pre-map `Moved`/`Resized` races).
+                #[cfg(target_os = "linux")]
+                {
+                    let app_for_main = app_handle.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        if let Some(win) = app_for_main.get_webview_window(window_labels::MAIN_LABEL) {
+                            fit_main_window_once(&win);
+                        }
+                    });
+                }
+                // Fallback path on Windows & macOS: when there's no saved window state
+                // for the plugin to restore (fresh install, deleted state file), no
+                // Resized/Moved event ever fires from the restore — schedule a delayed
+                // fit; the AtomicBool guard makes it a no-op if on_window_event beat us.
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let app_handle_clone = app_handle.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        if let Some(win) = app_handle_clone.get_webview_window("main") {
+                            fit_main_window_once(&win);
+                        }
+                    });
+                }
             }
 
             // ---- Window close: intercept and ask frontend ----
@@ -1024,6 +1302,18 @@ pub fn run_with(initial_file: Option<String>) {
                 }
             }
 
+            // AppKit can relayout the title bar during resize and fullscreen transitions.
+            #[cfg(target_os = "macos")]
+            RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true),
+                label,
+                ..
+            } if window_labels::is_editor_window(label) => {
+                if let Some(window) = app_handle.get_webview_window(label) {
+                    let _ = mac_chrome::align(&window, None);
+                }
+            }
+
             // ---- Minimize: let WebView2 trim the renderer (Windows) ----
             #[cfg(target_os = "windows")]
             RunEvent::WindowEvent {
@@ -1054,6 +1344,7 @@ pub fn run_with(initial_file: Option<String>) {
             // ---- macOS file open via double-click / Finder ----
             #[cfg(target_os = "macos")]
             RunEvent::Opened { urls } => {
+                restore_and_focus_main_window(&app_handle);
                 for url in urls {
                     let path = if url.scheme() == "file" {
                         url.to_file_path()

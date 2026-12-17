@@ -18,8 +18,10 @@ import { renderMarkdown, extractImageRoot } from './markdown';
 import { loadRenderDeps } from './render-deps';
 import { withPdfToc, type ResolvedPdfOptions } from './pdf-options';
 import { inlineLocalImages, rewriteImageUrls, rewriteLinkUrls } from './image-resolve';
+import { buildGithubMarkdownCss, type RenderStylePreset } from './github-markdown-style';
 import { blobToPng, loadImageBlob } from './image-clipboard';
 import { renderPlantumlForExport } from './plantuml';
+import { renderTldrawBlocksInContainer } from './diagram-export';
 import { buildPagedCanvas, searchWindowPx } from './pdf-paginate';
 import { buildExportCustomCss, getActiveCustomCss } from './custom-theme';
 
@@ -241,7 +243,25 @@ const PDF_CSS = `
     break-inside: avoid;
   }
   :where(.pdf-page) blockquote p { margin: .35em 0; }
+  :where(.pdf-page) blockquote ul, :where(.pdf-page) blockquote ol { padding-left: 1.5em; margin: .35em 0; }
+  :where(.pdf-page) blockquote ul.contains-task-list { padding-left: 1.5em; }
   :where(.pdf-page) ul, :where(.pdf-page) ol { padding-left: 1.8em; margin: .9em 0; }
+  :where(.pdf-page) ul.contains-task-list { padding-left: 1.8em; }
+  :where(.pdf-page) li.task-list-item,
+  :where(.pdf-page) ul.contains-task-list > li.task-list-item,
+  :where(.pdf-page) blockquote ul.contains-task-list > li.task-list-item {
+    list-style: none;
+    list-style-type: none;
+  }
+  :where(.pdf-page) ul.contains-task-list > li:not(.task-list-item),
+  :where(.pdf-page) blockquote ul.contains-task-list > li:not(.task-list-item) {
+    list-style-type: disc;
+  }
+  :where(.pdf-page) li.task-list-item > input.task-list-item-checkbox,
+  :where(.pdf-page) li.task-list-item > p:first-child > input.task-list-item-checkbox {
+    margin: 0 .45em 0 -1.35em;
+    vertical-align: middle;
+  }
   :where(.pdf-page) li { margin: .3em 0; }
   :where(.pdf-page) table {
     border-collapse: collapse;
@@ -255,6 +275,7 @@ const PDF_CSS = `
     border: 1px solid var(--border, #e4e6e9);
     padding: 7px 13px;
     text-align: left;
+    vertical-align: middle;
     /* #370 — a long unbreakable run (number, identifier, URL) widened the
        table past the page and html2canvas cut the right side off. Let it
        break inside the cell instead (see main.css @media print). */
@@ -262,11 +283,7 @@ const PDF_CSS = `
     word-break: break-word;
   }
   :where(.pdf-page) th::after, :where(.pdf-page) td::after {
-    content: '\\00a0';
-    display: inline-block;
-    width: 0;
-    overflow: hidden;
-    visibility: hidden;
+    content: '\\200b';
   }
   /* #271 — short cells stay on one line (see markdown.ts table_short_cells). */
   :where(.pdf-page) .cell-nowrap { white-space: nowrap; }
@@ -284,8 +301,12 @@ const PDF_CSS = `
   }
   .pdf-page img {
     max-width: 100%;
+    height: auto;
+    max-height: 820px;
     border-radius: 6px;
-    margin: 1.1em 0;
+    margin: 0.9em 0;
+    page-break-inside: avoid;
+    break-inside: avoid;
   }
   .pdf-page .mermaid-block {
     display: flex;
@@ -308,6 +329,7 @@ const PDF_CSS = `
 `;
 
 async function processMermaidBlocks(container: HTMLElement) {
+  await renderTldrawBlocksInContainer(container, false);
   const blocks = container.querySelectorAll('pre > code.language-mermaid');
   if (!blocks.length) return;   // no diagrams: never pay for the renderer
   // #522 — share the preview's serial queue and theme+source cache. Export
@@ -386,6 +408,7 @@ export interface JsPdfOutlineOptions {
 export interface JsPdfOutlineLike {
   add(parent: unknown, title: string, options: JsPdfOutlineOptions): unknown;
   makeString?: (val: string) => string;
+  render?: () => string;
   renderItems?: (parent: any) => void;
   ctx?: {
     val?: string;
@@ -395,6 +418,10 @@ export interface JsPdfOutlineLike {
         getCurrentPageInfo?: () => { pageNumber?: number };
         getPageInfo?: (pageNumber: number) => { objId: number };
         getVerticalCoordinateString?: (y: number) => string;
+        write?: (str: string) => void;
+        events?: {
+          subscribe?: (topic: string, callback: () => void) => unknown;
+        };
       };
     };
   };
@@ -430,6 +457,8 @@ export interface PdfMeasuredLink {
 
 const HEX_OUTLINE_PATCHED = Symbol.for('solomd.pdfHexOutlineString');
 const OUTLINE_DEST_PATCHED = Symbol.for('solomd.pdfOutlineDestTop');
+const OUTLINE_PAGEMODE_PATCHED = Symbol.for('solomd.pdfOutlinePageMode');
+const OUTLINE_PAGEMODE_SUBSCRIBED = Symbol.for('solomd.pdfOutlinePageModeSubscribed');
 
 /**
  * #563 — Encode a PDF `/Title` string safely for jsPDF's outline dictionary.
@@ -778,6 +807,7 @@ export function populatePdfOutline(
     };
     patchedObj[OUTLINE_DEST_PATCHED] = true;
   }
+  let addedCount = 0;
   const stack: Array<{ level: number; node: unknown }> = [];
   for (const h of headings) {
     const title = h.text.replace(/\s+/g, ' ').trim();
@@ -797,6 +827,30 @@ export function populatePdfOutline(
     }
     const node = outline.add(parent, title, addOpts);
     stack.push({ level, node });
+    addedCount++;
+  }
+  // #773 — Tell PDF viewers (Acrobat, Edge, Chrome, Preview, WPS, etc.) to
+  // auto-open the left bookmark sidebar whenever the PDF has outline items.
+  if (addedCount > 0 && typeof outline.render === 'function' && !patchedObj[OUTLINE_PAGEMODE_PATCHED]) {
+    const origRender = outline.render;
+    outline.render = function renderWithUseOutlines(this: JsPdfOutlineLike) {
+      const rendered = origRender.call(this);
+      const pdfDoc = this.ctx?.pdf;
+      const internal = pdfDoc?.internal as (NonNullable<NonNullable<JsPdfOutlineLike['ctx']>['pdf']>['internal'] & Record<symbol, boolean>) | undefined;
+      if (
+        internal &&
+        typeof internal.write === 'function' &&
+        typeof internal.events?.subscribe === 'function' &&
+        !internal[OUTLINE_PAGEMODE_SUBSCRIBED]
+      ) {
+        internal[OUTLINE_PAGEMODE_SUBSCRIBED] = true;
+        internal.events.subscribe('putCatalog', () => {
+          internal.write?.('/PageMode /UseOutlines');
+        });
+      }
+      return rendered;
+    };
+    patchedObj[OUTLINE_PAGEMODE_PATCHED] = true;
   }
 }
 
@@ -886,6 +940,8 @@ export interface PdfExportFlags {
   tocTitle?: string;
   /** #597 — Optional cover page title for merged folder books (rendered as a non-heading div so it never enters bookmarks/TOC). */
   coverTitle?: string;
+  /** #756 — Markdown rendering preset ('default' or 'github'). */
+  renderStyle?: RenderStylePreset;
 }
 
 export async function capturePdfRaster(
@@ -921,7 +977,9 @@ export async function capturePdfRaster(
 
   // Build an off-screen container that mimics the preview look.
   const styleEl = document.createElement('style');
-  styleEl.textContent = PDF_CSS;
+  const githubPdfCss =
+    exportFlags?.renderStyle === 'github' ? buildGithubMarkdownCss('.pdf-page') : '';
+  styleEl.textContent = githubPdfCss ? `${PDF_CSS}\n${githubPdfCss}` : PDF_CSS;
 
   // v2.5 F3: derived font / size CSS overlay (only when caller passed
   // options that the user actually customized). Empty string when the user
@@ -1093,12 +1151,12 @@ export async function capturePdfRaster(
       };
     });
 
-    // #515 — Measure heading positions on the live container before `toCanvas()`
-    // removes the overlay, so `finish()` can inject a navigable PDF outline.
+    // #515 / #772 — Measure heading positions on the live container before `toCanvas()`
+    // removes the overlay, skipping headings nested inside blockquotes/details/TOC.
     const rawHeadingsCss = Array.from(
       measurePage.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'),
     )
-      .filter((el) => !el.closest('.md-toc'))
+      .filter((el) => !el.closest('.md-toc, blockquote, details'))
       .map((el) => {
         const customLevel = Number(el.getAttribute('data-toc-level'));
         const level =

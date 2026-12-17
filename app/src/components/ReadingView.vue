@@ -12,7 +12,11 @@
 import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import Preview from './Preview.vue';
+import HtmlPreview from './HtmlPreview.vue';
+import ExcalidrawFileView from './ExcalidrawFileView.vue';
 import Icon from './Icons.vue';
+import { isHtmlTab } from '../lib/html-preview';
+import { isExcalidrawTab } from '../lib/excalidraw';
 import { useTabsStore } from '../stores/tabs';
 import { useTilesStore } from '../stores/tiles';
 import { useSettingsStore } from '../stores/settings';
@@ -30,7 +34,12 @@ const tab = computed(() => tabs.activeTab);
 const isMac = isMacOS();
 const previewRef = ref<InstanceType<typeof Preview> | null>(null);
 
-function onReadingSearchEvent() {
+function onReadingSearchEvent(e?: Event) {
+  const step = (e as CustomEvent | undefined)?.detail?.step;
+  if (step === 1 || step === -1) {
+    previewRef.value?.stepSearch?.(step);
+    return;
+  }
   previewRef.value?.openSearch?.();
 }
 
@@ -169,7 +178,20 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <div v-if="tab" class="reading-view__doc">
+      <HtmlPreview
+        v-if="isHtmlTab(tab)"
+        :source="tab.content"
+        :file-name="tab.fileName"
+        :file-path="tab.filePath"
+        skin="reading"
+      />
+      <ExcalidrawFileView
+        v-else-if="isExcalidrawTab(tab)"
+        :tab="tab"
+        read-only
+      />
       <Preview
+        v-else
         ref="previewRef"
         :source="tab.content"
         :file-path="tab.filePath"

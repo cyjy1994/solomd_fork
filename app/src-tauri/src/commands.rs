@@ -2,7 +2,7 @@ use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{Encoding, UTF_8};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct FileReadResult {
@@ -262,13 +262,222 @@ pub fn encode_for_disk(content: &str, encoding: &str) -> Result<Vec<u8>, String>
     Ok(cow.into_owned())
 }
 
-pub fn write_file_inner(path: String, content: String, encoding: String) -> Result<(), String> {
-    let bytes = encode_for_disk(&content, &encoding)?;
-    fs::write(&path, &bytes).map_err(|e| format!("write failed: {e}"))?;
+static ATOMIC_SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    super::watcher::mark_self_write(&path);
+fn is_lnk_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk"))
+        == Some(true)
+}
+
+fn is_transient_windows_lock(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Atomically write `bytes` to `path` via a sibling temporary file + `sync_all` + rename.
+///
+/// Feedback 2026-12-03 #2: plain `std::fs::write` opens the destination with
+/// `TRUNCATE_EXISTING` first, so any transient sharing violation (cloud sync,
+/// antivirus, Windows Search / shortcut shell handler) or I/O error mid-write
+/// leaves the original document truncated to 0 bytes while reporting a save
+/// failure. Writing to a sibling temp file first and swapping via `fs::rename`
+/// guarantees the original file is never truncated or emptied on failure.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    if is_lnk_path(path) && path.exists() {
+        return Err(
+            "Refusing to overwrite a Windows shortcut (.lnk) file directly; open the target document instead."
+                .to_string(),
+        );
+    }
+
+    // Preserve symlinks by targeting the canonical file behind the symlink.
+    let real_target = if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    if is_lnk_path(&real_target) && real_target.exists() {
+        return Err(
+            "Refusing to overwrite a Windows shortcut (.lnk) file directly; open the target document instead."
+                .to_string(),
+        );
+    }
+
+    // Fail fast before creating any temp file if the destination is explicitly read-only.
+    let existing_meta = fs::metadata(&real_target).ok();
+    if let Some(ref meta) = existing_meta {
+        if meta.permissions().readonly() {
+            return Err("write failed: target file is read-only".to_string());
+        }
+    }
+
+    let parent = real_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    let mut create_err: Option<std::io::Error> = None;
+    for _ in 0..8 {
+        let seq = ATOMIC_SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".solomd-save-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                create_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    let (tmp_path, mut tmp_file) = match (tmp_path, tmp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            let reason = create_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "could not allocate temporary save file".to_string());
+            return Err(format!("write failed: {reason}"));
+        }
+    };
+
+    if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write failed: {e}"));
+    }
+
+    // Preserve existing permissions on Unix (e.g. executable or group-writable notes).
+    #[cfg(unix)]
+    if let Some(ref meta) = existing_meta {
+        let _ = tmp_file.set_permissions(meta.permissions());
+    }
+
+    // Drop handle before renaming (mandatory on Windows).
+    drop(tmp_file);
+
+    // Atomically swap temp file over target, retrying briefly on transient Windows locks.
+    let retry_delays_ms: [u64; 5] = [30, 60, 120, 200, 300];
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..=retry_delays_ms.len() {
+        match fs::rename(&tmp_path, &real_target) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) if attempt < retry_delays_ms.len() && is_transient_windows_lock(&e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(retry_delays_ms[attempt]));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    if let Some(e) = last_err {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write failed: {e}"));
+    }
 
     Ok(())
+}
+
+fn is_internal_log_noise_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.solomd-sync/")
+        || norm.contains("/.solomd-versions/")
+        || norm.contains("/.solomd/session")
+        || norm.contains("/.solomd-save-")
+        || norm.contains("/solomd-textpack/")
+}
+
+pub fn write_file_inner(path: String, content: String, encoding: String) -> Result<(), String> {
+    let bytes = encode_for_disk(&content, &encoding)?;
+    atomic_write_bytes(Path::new(&path), &bytes)?;
+
+    super::watcher::mark_self_write(&path);
+    if !is_internal_log_noise_path(&path) {
+        super::webdav_sync::append_local_log(&format!("文件保存：{path}"));
+    }
+
+    Ok(())
+}
+
+/// Resolve a Windows `.lnk` shell shortcut to its real target path so opening a
+/// shortcut to a Markdown note edits/saves the underlying `.md` file rather than
+/// reading raw `.lnk` binary data. On non-Windows platforms returns `path` as-is.
+#[tauri::command]
+pub async fn resolve_shortcut_path(path: String) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_lnk_path(Path::new(&path)) {
+            return Ok(path);
+        }
+        tauri::async_runtime::spawn_blocking(move || resolve_windows_lnk_target(&path))
+            .await
+            .map_err(|e| format!("join: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(path)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn resolve_windows_lnk_target(path: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    if !is_lnk_path(Path::new(path)) {
+        return Ok(path.to_string());
+    }
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             $s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SOLOMD_LNK_PATH); \
+             if ($s.TargetPath) { [Console]::Write($s.TargetPath) }",
+        ])
+        .env("SOLOMD_LNK_PATH", path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("shortcut resolve failed: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "shortcut resolve failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if target.is_empty() {
+        return Err("shortcut has no target path".to_string());
+    }
+    Ok(target)
 }
 
 /// Read raw bytes from disk. v3.5: counterpart to `write_binary_file` —
@@ -285,6 +494,19 @@ pub async fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
     })
     .await
     .map_err(|e| format!("join: {e}"))?
+}
+
+/// #735 — Raw binary counterpart to `read_binary_file` using Tauri 2's zero-JSON
+/// `ipc::Response`. Avoids expanding large images into 4x–12x JSON `number[]`
+/// arrays during multi-hundred-MB DOCX/PDF exports.
+#[tauri::command]
+pub async fn read_binary_file_raw(path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        fs::read(&path).map_err(|e| format!("read failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Upper bound for `fetch_image_bytes`: an image bigger than this is not
@@ -354,6 +576,96 @@ pub async fn write_binary_file(
     .map_err(|e| format!("join: {e}"))?
 }
 
+fn percent_decode_header(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "invalid percent-encoding".to_string())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| "invalid hex in header".to_string())?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8 in path header".to_string())
+}
+
+/// #735 — Streamed raw-binary chunk writer for large exports (e.g. 289MB+ DOCX
+/// with many embedded images). Receives raw `Uint8Array` body without JSON
+/// serialization (`Array.from` on a 289MB buffer explodes V8/WebView2 memory and
+/// exceeds IPC limits).
+#[tauri::command]
+pub async fn write_binary_file_chunk_raw(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let raw_path = request
+        .headers()
+        .get("x-solomd-path")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "missing x-solomd-path header".to_string())?;
+    let path = percent_decode_header(raw_path)?;
+    let append = request
+        .headers()
+        .get("x-solomd-append")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let data = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("write_binary_file_chunk_raw requires a raw binary body".into())
+        }
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "android")]
+        if path.starts_with("content://") {
+            if append {
+                return Err("chunked append not supported on Android content:// URIs".into());
+            }
+            return write_android_content_uri(&app, &path, &data);
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = &app;
+        write_binary_file_chunk_inner(&path, &data, append)
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))?
+}
+
+pub fn write_binary_file_chunk_inner(path: &str, data: &[u8], append: bool) -> Result<(), String> {
+    use std::io::Write;
+    if !append {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open failed: {e}"))?;
+    file.write_all(data)
+        .map_err(|e| format!("write failed: {e}"))?;
+    super::watcher::mark_self_write(path);
+    Ok(())
+}
+
 /// #148 / Android export fix — `saveDialog` on Android launches SAF's
 /// `Intent.ACTION_CREATE_DOCUMENT` and returns a `content://` URI, which
 /// `std::fs::write` / `std::fs::create_dir_all` cannot open (attempting to
@@ -395,6 +707,266 @@ pub fn write_binary_file_inner(path: String, data: Vec<u8>) -> Result<(), String
     // pops the "File Changed on Disk" dialog on the file the user just opened.
     super::watcher::mark_self_write(&path);
     Ok(())
+}
+
+/// #724 — Return the OS temporary directory so `.textpack` archives can unpack
+/// into a clean temp folder instead of polluting the user's working directory.
+#[tauri::command]
+pub fn get_temp_dir() -> String {
+    std::env::temp_dir().to_string_lossy().to_string()
+}
+
+/// #724 — Permanently remove an unpacked `.textpack` working folder under
+/// `<OS temp>/solomd-textpack` without sending temporary files to the OS
+/// Recycle Bin / Trash (unlike `fs_delete`). Refuses paths outside that root.
+pub fn cleanup_temp_dir_inner(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.exists() {
+        return Ok(());
+    }
+    let allowed_root = std::env::temp_dir().join("solomd-textpack");
+    if !allowed_root.exists() {
+        return Err("refusing to remove path outside solomd-textpack temp root".into());
+    }
+    let root_canon = fs::canonicalize(&allowed_root)
+        .map_err(|e| format!("canonicalize temp root failed: {e}"))?;
+    let target_canon = fs::canonicalize(target)
+        .map_err(|e| format!("canonicalize target failed: {e}"))?;
+    if target_canon == root_canon || !target_canon.starts_with(&root_canon) {
+        return Err("refusing to remove path outside solomd-textpack temp root".into());
+    }
+    if target_canon.is_dir() {
+        fs::remove_dir_all(&target_canon).map_err(|e| format!("cleanup temp dir failed: {e}"))
+    } else {
+        fs::remove_file(&target_canon).map_err(|e| format!("cleanup temp file failed: {e}"))
+    }
+}
+
+#[tauri::command]
+pub fn cleanup_temp_dir(
+    watcher: tauri::State<'_, super::watcher::WatcherState>,
+    path: String,
+) -> Result<(), String> {
+    super::watcher::unwatch_under_path(&watcher, Path::new(&path));
+    cleanup_temp_dir_inner(path)
+}
+
+pub fn repack_textpack_inner(
+    output_path: &str,
+    markdown: &str,
+    assets: &[(String, String)],
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zip::write::SimpleFileOptions;
+    use zip::CompressionMethod;
+
+    let out = Path::new(output_path);
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.solomd-tmp-{}-{}",
+        out.file_name().and_then(|n| n.to_str()).unwrap_or("bundle.textpack"),
+        std::process::id(),
+        stamp
+    );
+    let tmp_path = out
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+
+    let write_res: Result<(), String> = (|| {
+        let file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("create temp textpack failed: {e}"))?;
+        let mut zip = zip::ZipWriter::new(file);
+
+        let opts_deflated =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts_stored =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        let info_json = "{\n  \"version\": 2,\n  \"type\": \"net.daringfireball.markdown\",\n  \"creatorIdentifier\": \"app.solomd.editor\"\n}\n";
+        zip.start_file("info.json", opts_deflated)
+            .map_err(|e| format!("zip info.json failed: {e}"))?;
+        zip.write_all(info_json.as_bytes())
+            .map_err(|e| format!("write info.json failed: {e}"))?;
+
+        zip.start_file("text.markdown", opts_deflated)
+            .map_err(|e| format!("zip text.markdown failed: {e}"))?;
+        zip.write_all(markdown.as_bytes())
+            .map_err(|e| format!("write text.markdown failed: {e}"))?;
+
+        let mut seen = std::collections::HashSet::new();
+        for (bundle_name, abs_src) in assets {
+            if bundle_name.is_empty() || !seen.insert(bundle_name.clone()) {
+                continue;
+            }
+            if let Ok(mut src_file) = fs::File::open(abs_src) {
+                let entry_name = format!("assets/{bundle_name}");
+                zip.start_file(&entry_name, opts_stored)
+                    .map_err(|e| format!("zip asset {bundle_name} failed: {e}"))?;
+                std::io::copy(&mut src_file, &mut zip)
+                    .map_err(|e| format!("copy asset {bundle_name} failed: {e}"))?;
+            }
+        }
+
+        let out_file = zip.finish().map_err(|e| format!("zip finish failed: {e}"))?;
+        let _ = out_file.sync_all();
+        drop(out_file);
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // Replace target archive atomically where supported; fall back to copy+remove on Windows if needed.
+    if let Err(_) = fs::rename(&tmp_path, out) {
+        if let Err(e) = fs::copy(&tmp_path, out) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("replace textpack failed: {e}"));
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    super::watcher::mark_self_write(output_path);
+    Ok(())
+}
+
+/// #724 — Stream-repack a `.textpack` ZIP archive natively in Rust on a
+/// blocking thread so notes with 30–200+ pasted images never freeze WebView2
+/// or blow up IPC JSON limits (`Array.from(zipBuf)`).
+#[tauri::command]
+pub async fn repack_textpack(
+    output_path: String,
+    markdown: String,
+    assets: Vec<(String, String)>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        repack_textpack_inner(&output_path, &markdown, &assets)
+    })
+    .await
+    .map_err(|e| format!("repack_textpack join error: {e}"))?
+}
+
+/// #735 — Stream-extract a `.textpack` ZIP archive natively in Rust on a
+/// blocking thread so opening 170MB–300MB+ `.textpack` bundles never loads the
+/// whole archive into WebView2 JS memory or crashes IPC with giant JSON arrays.
+/// Returns the extracted `<output_dir>/<stem>.md` path.
+pub fn extract_textpack_inner(
+    archive_path: &str,
+    output_dir: &str,
+    stem: &str,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    let zip_file =
+        fs::File::open(archive_path).map_err(|e| format!("open textpack failed: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(zip_file).map_err(|e| format!("invalid textpack archive: {e}"))?;
+
+    let out_dir = Path::new(output_dir);
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir work dir failed: {e}"))?;
+    let assets_dir = out_dir.join("assets");
+
+    let mut primary_md_idx: Option<usize> = None;
+    let mut fallback_md_idx: Option<usize> = None;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("read zip entry {idx} failed: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        if raw_name.contains("__MACOSX") || raw_name.ends_with('/') {
+            continue;
+        }
+        let lower = raw_name.to_ascii_lowercase();
+
+        // Check for bundled asset (`assets/<name>` or `<bundle>/assets/<name>`)
+        if let Some(pos) = lower.find("assets/") {
+            let is_boundary = pos == 0 || lower.as_bytes()[pos - 1] == b'/';
+            if is_boundary {
+                let tail = &raw_name[pos + "assets/".len()..];
+                let base_name = tail.rsplit('/').next().unwrap_or(tail);
+                if !base_name.is_empty()
+                    && base_name != "."
+                    && base_name != ".."
+                    && !base_name.contains('/')
+                    && !base_name.contains('\\')
+                {
+                    fs::create_dir_all(&assets_dir)
+                        .map_err(|e| format!("mkdir assets dir failed: {e}"))?;
+                    let dest = assets_dir.join(base_name);
+                    let mut out_f = fs::File::create(&dest)
+                        .map_err(|e| format!("create asset {base_name} failed: {e}"))?;
+                    std::io::copy(&mut entry, &mut out_f)
+                        .map_err(|e| format!("extract asset {base_name} failed: {e}"))?;
+                }
+                continue;
+            }
+        }
+
+        let file_base = lower.rsplit('/').next().unwrap_or(&lower);
+        if matches!(file_base, "text.markdown" | "text.md" | "text.txt") {
+            if primary_md_idx.is_none() {
+                primary_md_idx = Some(idx);
+            }
+        } else if (file_base.ends_with(".markdown") || file_base.ends_with(".md"))
+            && fallback_md_idx.is_none()
+        {
+            fallback_md_idx = Some(idx);
+        }
+    }
+
+    let mut markdown = String::new();
+    if let Some(md_idx) = primary_md_idx.or(fallback_md_idx) {
+        let mut md_entry = archive
+            .by_index(md_idx)
+            .map_err(|e| format!("read markdown entry failed: {e}"))?;
+        md_entry
+            .read_to_string(&mut markdown)
+            .map_err(|e| format!("decode markdown entry failed: {e}"))?;
+    }
+
+    // Normalize `./assets/` references to `assets/` so relative paths resolve inside `output_dir`.
+    let normalized_md = markdown.replace("(./assets/", "(assets/").replace("\"./assets/", "\"assets/").replace("'./assets/", "'assets/");
+    let safe_stem = stem
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect::<String>();
+    let safe_stem = if safe_stem.trim().is_empty() {
+        "Bundle".to_string()
+    } else {
+        safe_stem
+    };
+    let md_path = out_dir.join(format!("{safe_stem}.md"));
+    fs::write(&md_path, normalized_md.as_bytes())
+        .map_err(|e| format!("write extracted markdown failed: {e}"))?;
+
+    Ok(md_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn extract_textpack(
+    archive_path: String,
+    output_dir: String,
+    stem: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        extract_textpack_inner(&archive_path, &output_dir, &stem)
+    })
+    .await
+    .map_err(|e| format!("extract_textpack join error: {e}"))?
 }
 
 /// Trigger the OS native print dialog for the given webview window. The
@@ -780,6 +1352,11 @@ fn inject_pdf_outlines_lopdf(
 
     if let Ok(catalog) = doc.catalog_mut() {
         catalog.set("Outlines", root_id);
+        // #773 — Ask PDF viewers (Adobe Acrobat, Edge, Chrome, Preview, WPS, etc.)
+        // to open the left-hand bookmark/outline panel automatically on load.
+        if !top_indices.is_empty() {
+            catalog.set("PageMode", Object::Name(b"UseOutlines".to_vec()));
+        }
     }
     doc.save(path).map_err(|e| format!("save pdf outlines: {e}"))?;
     Ok(())
@@ -1190,27 +1767,107 @@ pub fn fs_create_dir(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn fs_delete(path: String) -> Result<(), String> {
+pub fn fs_delete(
+    watcher: tauri::State<'_, super::watcher::WatcherState>,
+    path: String,
+) -> Result<(), String> {
+    super::watcher::unwatch_under_path(&watcher, Path::new(&path));
+    fs_delete_inner(path)
+}
+
+pub fn fs_delete_inner(path: String) -> Result<(), String> {
     let p = Path::new(&path);
     if !p.exists() {
         return Ok(()); // idempotent — already gone is fine
     }
+    let is_dir = p.is_dir();
+    let dir_name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    // #824 — Snapshot child files before deleting a folder so the unified log
+    // records every cascaded file deletion alongside the folder delete event.
+    let mut cascaded_files: Vec<String> = Vec::new();
+    let mut cascaded_overflow: usize = 0;
+    const MAX_LOGGED_CASCADE: usize = 200;
+    if is_dir && !is_internal_log_noise_path(&path) {
+        for entry in walkdir::WalkDir::new(p)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                if e.file_type().is_dir() {
+                    let n = e.file_name().to_string_lossy();
+                    if matches!(n.as_ref(), ".git" | ".solomd" | ".solomd-sync" | ".solomd-versions") {
+                        return false;
+                    }
+                }
+                true
+            })
+            .flatten()
+        {
+            if entry.file_type().is_file() {
+                if let Ok(rel) = entry.path().strip_prefix(p) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if cascaded_files.len() < MAX_LOGGED_CASCADE {
+                        cascaded_files.push(format!("{dir_name}/{rel_str}"));
+                    } else {
+                        cascaded_overflow += 1;
+                    }
+                }
+            }
+        }
+        cascaded_files.sort();
+    }
+
     // #112 — on desktop, deleting moves to the OS trash (Finder 废纸篓 /
     // Windows recycle bin / XDG trash) so a mis-click is recoverable; a user
     // permanently lost a file to the old unlink behavior. Fall back to the
     // permanent path only if the trash service errors (e.g. a filesystem
     // without trash support), so delete still works everywhere.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        if trash::delete(p).is_ok() {
-            return Ok(());
+    let deleted_ok = {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            trash::delete(p).is_ok()
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            false
+        }
+    };
+    if !deleted_ok {
+        let res = if is_dir {
+            fs::remove_dir_all(p).map_err(|e| format!("delete dir failed: {e}"))
+        } else {
+            fs::remove_file(p).map_err(|e| format!("delete file failed: {e}"))
+        };
+        if let Err(err) = res {
+            if !is_internal_log_noise_path(&path) {
+                let kind = if is_dir { "文件夹" } else { "文件" };
+                super::webdav_sync::append_local_log(&format!("删除{kind}失败：{path}（{err}）"));
+            }
+            return Err(err);
         }
     }
-    if p.is_dir() {
-        fs::remove_dir_all(p).map_err(|e| format!("delete dir failed: {e}"))
-    } else {
-        fs::remove_file(p).map_err(|e| format!("delete file failed: {e}"))
+
+    if !is_internal_log_noise_path(&path) {
+        if is_dir {
+            super::webdav_sync::append_local_log(&format!("删除文件夹：{path}"));
+            for child in &cascaded_files {
+                super::webdav_sync::append_local_log(&format!("文件夹连带删除文件：{child}"));
+            }
+            if cascaded_overflow > 0 {
+                super::webdav_sync::append_local_log(&format!(
+                    "文件夹连带删除文件：… 其余 {cascaded_overflow} 个文件"
+                ));
+            }
+        } else {
+            super::webdav_sync::append_local_log(&format!("删除文件：{path}"));
+        }
     }
+    Ok(())
 }
 
 /// Does this path exist and is it a directory?
@@ -1348,7 +2005,73 @@ pub fn vim_switch_input_method(app: tauri::AppHandle, mode: String) -> Result<()
         });
         return Ok(());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+        use tauri::Manager;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SendMessageW};
+
+        #[link(name = "imm32")]
+        extern "system" {
+            fn ImmGetDefaultIMEWnd(hwnd: isize) -> isize;
+        }
+
+        const WM_IME_CONTROL: u32 = 0x0283;
+        const IMC_GETCONVERSIONMODE: usize = 0x0001;
+        const IMC_SETCONVERSIONMODE: usize = 0x0002;
+        const IMC_GETOPENSTATUS: usize = 0x0005;
+        const IMC_SETOPENSTATUS: usize = 0x0006;
+        const IME_CMODE_NATIVE: isize = 0x0001;
+
+        static SAVED_IME_ACTIVE: AtomicBool = AtomicBool::new(false);
+        static SAVED_IME_CONV: AtomicIsize = AtomicIsize::new(IME_CMODE_NATIVE);
+
+        let is_insert = mode == "insert";
+        let main_hwnd = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+
+        unsafe {
+            let fg = GetForegroundWindow() as isize;
+            let target_hwnd = if fg != 0 { fg } else { main_hwnd };
+            if target_hwnd == 0 {
+                return Ok(());
+            }
+            let ime_wnd = ImmGetDefaultIMEWnd(target_hwnd);
+            if ime_wnd == 0 {
+                return Ok(());
+            }
+            if is_insert {
+                if SAVED_IME_ACTIVE.swap(false, Ordering::SeqCst) {
+                    let conv = SAVED_IME_CONV.load(Ordering::SeqCst);
+                    SendMessageW(ime_wnd as _, WM_IME_CONTROL, IMC_SETOPENSTATUS, 1);
+                    SendMessageW(
+                        ime_wnd as _,
+                        WM_IME_CONTROL,
+                        IMC_SETCONVERSIONMODE,
+                        conv | IME_CMODE_NATIVE,
+                    );
+                }
+            } else {
+                let open = SendMessageW(ime_wnd as _, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0);
+                let conv = SendMessageW(ime_wnd as _, WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 0);
+                if open != 0 && (conv & IME_CMODE_NATIVE) != 0 {
+                    SAVED_IME_CONV.store(conv, Ordering::SeqCst);
+                    SAVED_IME_ACTIVE.store(true, Ordering::SeqCst);
+                    SendMessageW(
+                        ime_wnd as _,
+                        WM_IME_CONTROL,
+                        IMC_SETCONVERSIONMODE,
+                        conv & !IME_CMODE_NATIVE,
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (&app, mode);
         Ok(())
@@ -1389,6 +2112,52 @@ pub async fn fs_rename(
     .map_err(|e| format!("join: {e}"))?
 }
 
+fn display_rel_for_log(p: &Path, workspace_root: Option<&str>) -> String {
+    let p_norm = p.to_string_lossy().replace('\\', "/");
+    if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_norm = ws.replace('\\', "/").trim_end_matches('/').to_string();
+        if !ws_norm.is_empty() {
+            let prefix = format!("{ws_norm}/");
+            #[cfg(target_os = "windows")]
+            let matches_prefix = p_norm
+                .to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase());
+            #[cfg(not(target_os = "windows"))]
+            let matches_prefix = p_norm.starts_with(&prefix);
+            if matches_prefix {
+                return p_norm[prefix.len()..].to_string();
+            }
+            #[cfg(target_os = "windows")]
+            let exact_ws = p_norm.eq_ignore_ascii_case(&ws_norm);
+            #[cfg(not(target_os = "windows"))]
+            let exact_ws = p_norm == ws_norm;
+            if exact_ws {
+                return String::new();
+            }
+        }
+    }
+    p_norm
+}
+
+fn same_parent_dir(a: &Path, b: &Path) -> bool {
+    let pa = a
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    let pb = b
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    {
+        pa.eq_ignore_ascii_case(&pb)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        pa == pb
+    }
+}
+
 pub fn fs_rename_with_workspace(
     from: String,
     to: String,
@@ -1397,15 +2166,33 @@ pub fn fs_rename_with_workspace(
 ) -> Result<Vec<String>, String> {
     let from_p = Path::new(&from);
     let to_p = Path::new(&to);
+    let is_dir = from_p.is_dir();
+    let kind_zh = if is_dir { "文件夹" } else { "文件" };
+    let same_parent = same_parent_dir(from_p, to_p);
+    let from_disp = display_rel_for_log(from_p, workspace_root.as_deref());
+    let to_disp = display_rel_for_log(to_p, workspace_root.as_deref());
+    let log_rename_err = |err: &str| {
+        if !is_internal_log_noise_path(&from) {
+            let op_zh = if same_parent { "改名" } else { "移动" };
+            super::webdav_sync::append_local_log(&format!(
+                "{kind_zh}{op_zh}失败：{from_disp} ➜ {to_disp}（{err}）"
+            ));
+        }
+    };
+
     if !from_p.exists() {
-        return Err(format!("source missing: {from}"));
+        let err = format!("source missing: {from}");
+        log_rename_err(&err);
+        return Err(err);
     }
     let case_only_rename = from_p != to_p
         && from_p
             .to_string_lossy()
             .eq_ignore_ascii_case(&to_p.to_string_lossy());
     if to_p.exists() && !case_only_rename {
-        return Err(format!("target already exists: {to}"));
+        let err = format!("target already exists: {to}");
+        log_rename_err(&err);
+        return Err(err);
     }
 
     // v4.3.5 — per-file `.assets/` follow-along. Only applies to markdown files
@@ -1432,13 +2219,48 @@ pub fn fs_rename_with_workspace(
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        fs::rename(from_p, &tmp).map_err(|e| format!("rename failed: {e}"))?;
+        if let Err(e) = fs::rename(from_p, &tmp) {
+            let err = format!("rename failed: {e}");
+            log_rename_err(&err);
+            return Err(err);
+        }
         if let Err(e) = fs::rename(&tmp, to_p) {
             let _ = fs::rename(&tmp, from_p);
-            return Err(format!("rename failed: {e}"));
+            let err = format!("rename failed: {e}");
+            log_rename_err(&err);
+            return Err(err);
         }
-    } else {
-        fs::rename(from_p, to_p).map_err(|e| format!("rename failed: {e}"))?;
+    } else if let Err(e) = fs::rename(from_p, to_p) {
+        let err = format!("rename failed: {e}");
+        log_rename_err(&err);
+        return Err(err);
+    }
+
+    // #824 — Record local rename / move completion in the unified daily log.
+    if !is_internal_log_noise_path(&from) {
+        if same_parent {
+            super::webdav_sync::append_local_log(&format!(
+                "{kind_zh}改名成功：{from_disp} ➜ {to_disp}"
+            ));
+        } else {
+            let item_name = from_p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| from_disp.clone());
+            let old_parent = from_p
+                .parent()
+                .map(|p| display_rel_for_log(p, workspace_root.as_deref()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "根目录".to_string());
+            let new_parent = to_p
+                .parent()
+                .map(|p| display_rel_for_log(p, workspace_root.as_deref()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "根目录".to_string());
+            super::webdav_sync::append_local_log(&format!(
+                "{kind_zh}{item_name}移动：`{old_parent}` ➜ `{new_parent}`"
+            ));
+        }
     }
 
     let mut extra_pairs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
@@ -1547,11 +2369,13 @@ fn rewrite_assets_refs(file: &Path, old_assets: &Path, new_assets: &Path) -> Res
 
 #[tauri::command]
 pub async fn fs_move(
+    watcher: tauri::State<'_, super::watcher::WatcherState>,
     from: String,
     to: String,
     workspace_root: Option<String>,
     update_links: Option<bool>,
 ) -> Result<Vec<String>, String> {
+    super::watcher::unwatch_under_path(&watcher, Path::new(&from));
     tauri::async_runtime::spawn_blocking(move || {
         fs_move_with_workspace(from, to, workspace_root, update_links.unwrap_or(true))
     })
@@ -1572,24 +2396,48 @@ pub fn fs_move_with_workspace(
 ) -> Result<Vec<String>, String> {
     let from_p = Path::new(&from);
     let to_p = Path::new(&to);
+    let is_dir = from_p.is_dir();
+    let kind_zh = if is_dir { "文件夹" } else { "文件" };
+    let from_disp = display_rel_for_log(from_p, workspace_root.as_deref());
+    let to_disp = display_rel_for_log(to_p, workspace_root.as_deref());
+    let log_move_err = |err: &str| {
+        if !is_internal_log_noise_path(&from) {
+            super::webdav_sync::append_local_log(&format!(
+                "{kind_zh}移动失败：{from_disp} ➜ {to_disp}（{err}）"
+            ));
+        }
+    };
     if !from_p.exists() {
-        return Err(format!("source missing: {from}"));
+        let err = format!("source missing: {from}");
+        log_move_err(&err);
+        return Err(err);
     }
-    let to_parent = to_p
-        .parent()
-        .ok_or_else(|| "destination has no parent folder".to_string())?;
+    let to_parent = match to_p.parent() {
+        Some(p) => p,
+        None => {
+            let err = "destination has no parent folder".to_string();
+            log_move_err(&err);
+            return Err(err);
+        }
+    };
     if !to_parent.is_dir() {
-        return Err(format!("destination folder missing: {}", to_parent.display()));
+        let err = format!("destination folder missing: {}", to_parent.display());
+        log_move_err(&err);
+        return Err(err);
     }
     if to_p.exists() {
-        return Err(format!("target already exists: {to}"));
+        let err = format!("target already exists: {to}");
+        log_move_err(&err);
+        return Err(err);
     }
     // Dropping a folder onto itself or onto one of its own descendants would
     // move a directory inside its own subtree. The OS refuses that with a
     // localized errno; catching it here lets the UI say something useful,
     // and lets the tree reject the drop before it ever starts.
-    if from_p.is_dir() && is_self_or_descendant(from_p, to_parent) {
-        return Err("a folder cannot be moved inside itself".to_string());
+    if is_dir && is_self_or_descendant(from_p, to_parent) {
+        let err = "a folder cannot be moved inside itself".to_string();
+        log_move_err(&err);
+        return Err(err);
     }
 
     // Same per-file `.assets/` follow-along as `fs_rename`. On a move the
@@ -1598,7 +2446,32 @@ pub fn fs_move_with_workspace(
     let from_assets = sibling_assets_dir(from_p);
     let to_assets = sibling_assets_dir(to_p);
 
-    move_tree(from_p, to_p)?;
+    if let Err(err) = move_tree(from_p, to_p) {
+        log_move_err(&err);
+        return Err(err);
+    }
+
+    // #824 — Record local file/folder move in the unified daily log.
+    if !is_internal_log_noise_path(&from) {
+        let item_name = from_p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| from_disp.clone());
+        let old_parent = from_p
+            .parent()
+            .map(|p| display_rel_for_log(p, workspace_root.as_deref()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "根目录".to_string());
+        let new_parent = display_rel_for_log(to_parent, workspace_root.as_deref());
+        let new_parent_disp = if new_parent.is_empty() {
+            "根目录".to_string()
+        } else {
+            new_parent
+        };
+        super::webdav_sync::append_local_log(&format!(
+            "{kind_zh}{item_name}移动：`{old_parent}` ➜ `{new_parent_disp}`"
+        ));
+    }
 
     let mut moved_roots: Vec<Vec<String>> = vec![abs_segments(from_p)];
     let mut extra_pairs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
@@ -2628,6 +3501,7 @@ pub fn entry_times(meta: &fs::Metadata) -> (Option<u64>, Option<u64>) {
 /// "instant" and "10 seconds with the antivirus also doing on-access
 /// scanning". Reported by user 2026-04-26 as "Win 下打开一个文件比较多
 /// 的目录还是有些卡顿".
+#[allow(dead_code)]
 pub fn list_dir_inner(path: String, show_hidden: bool) -> Result<Vec<DirEntry>, String> {
     list_dir_with(path, show_hidden, false)
 }
@@ -3073,18 +3947,26 @@ pub fn delete_frontmatter_property_str(raw: &str, key: &str) -> Result<String, S
 /// the open editor without a re-read. Body bytes + key order are preserved.
 #[tauri::command]
 pub async fn update_frontmatter_property(
+    app: tauri::AppHandle,
     path: String,
     key: String,
     value: serde_json::Value,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let path_for_index = path.clone();
+    let next = tauri::async_runtime::spawn_blocking(move || {
         let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let next = set_frontmatter_property_str(&raw, &key, &value)?;
+        super::watcher::mark_self_write(&path);
         fs::write(&path, &next).map_err(|e| e.to_string())?;
-        Ok(next)
+        Ok::<String, String>(next)
     })
     .await
-    .map_err(|e| format!("join: {e}"))?
+    .map_err(|e| format!("join: {e}"))??;
+    #[cfg(not(target_os = "android"))]
+    super::workspace_index::reindex_path(&app, Path::new(&path_for_index));
+    #[cfg(target_os = "android")]
+    let _ = (&app, &path_for_index);
+    Ok(next)
 }
 
 /// Tauri command: surgically delete a frontmatter property on `path` and
@@ -3092,17 +3974,25 @@ pub async fn update_frontmatter_property(
 /// of the remaining keys are preserved.
 #[tauri::command]
 pub async fn delete_frontmatter_property(
+    app: tauri::AppHandle,
     path: String,
     key: String,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let path_for_index = path.clone();
+    let next = tauri::async_runtime::spawn_blocking(move || {
         let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let next = delete_frontmatter_property_str(&raw, &key)?;
+        super::watcher::mark_self_write(&path);
         fs::write(&path, &next).map_err(|e| e.to_string())?;
-        Ok(next)
+        Ok::<String, String>(next)
     })
     .await
-    .map_err(|e| format!("join: {e}"))?
+    .map_err(|e| format!("join: {e}"))??;
+    #[cfg(not(target_os = "android"))]
+    super::workspace_index::reindex_path(&app, Path::new(&path_for_index));
+    #[cfg(target_os = "android")]
+    let _ = (&app, &path_for_index);
+    Ok(next)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -3114,29 +4004,355 @@ pub struct UpdateProgressPayload {
     pub source: String,
 }
 
-fn installer_asset_name(clean_ver: &str) -> Option<String> {
+/// #740 / custom-path MSI fix — Detect whether the current Windows executable is
+/// running as a portable build rather than an MSI/NSIS system install, Scoop
+/// install, or cargo dev binary.
+///
+/// Positive portable markers ONLY (`data/` folder beside `SoloMD.exe`, or the
+/// portable `README.txt` shipped inside official `-portable.zip` builds when the
+/// folder is not a registered MSI/NSIS install). Never default to `true` merely
+/// because the user installed the MSI to a custom drive/folder (e.g.
+/// `D:\软件\solomd\已安装\SoloMD.exe`).
+#[cfg(any(target_os = "windows", test))]
+pub fn is_windows_portable_install_with_registry(
+    exe_path: &Path,
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    local_app_data: Option<&str>,
+    registered_install_dirs: &[String],
+) -> bool {
+    let Some(exe_dir) = exe_path.parent() else {
+        return false;
+    };
+    // Explicit portable data folder beside SoloMD.exe always wins (#295).
+    if exe_dir.join("data").is_dir() {
+        return true;
+    }
+    // NSIS uninstaller beside exe means installed build.
+    if exe_dir.join("uninstall.exe").is_file() {
+        return false;
+    }
+    let norm = |s: &str| {
+        let trimmed = s.trim().trim_matches('"').replace('/', "\\");
+        let no_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(&trimmed);
+        no_verbatim.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    // On POSIX test hosts, `Path::new(r"C:\Program Files\SoloMD\SoloMD.exe").parent()`
+    // returns `Some("")` because `\` is not a POSIX separator. Fall back to splitting
+    // the normalized backslash path so unit tests behave identically on all OSes.
+    let dir_norm = {
+        let p = norm(&exe_dir.to_string_lossy());
+        if p.is_empty() {
+            let full = norm(&exe_path.to_string_lossy());
+            match full.rfind('\\') {
+                Some(idx) => full[..idx].to_string(),
+                None => full,
+            }
+        } else {
+            p
+        }
+    };
+    if dir_norm.contains("\\scoop\\apps\\")
+        || dir_norm.contains("\\target\\debug")
+        || dir_norm.contains("\\target\\release")
+    {
+        return false;
+    }
+    for sys_root in [program_files, program_files_x86].into_iter().flatten() {
+        let root_norm = norm(sys_root);
+        if !root_norm.is_empty()
+            && (dir_norm == root_norm || dir_norm.starts_with(&format!("{root_norm}\\")))
+        {
+            return false;
+        }
+    }
+    if let Some(local) = local_app_data {
+        let legacy_nsis = format!("{}\\solomd", norm(local));
+        if dir_norm == legacy_nsis || dir_norm.starts_with(&format!("{legacy_nsis}\\")) {
+            return false;
+        }
+    }
+    // Registered Windows MSI / NSIS install directory (including custom paths
+    // like `D:\软件\solomd\已安装`) is never portable — even if an older build
+    // mistakenly ran the portable updater and dropped a stray `README.txt` there.
+    for reg_dir in registered_install_dirs {
+        let reg_norm = norm(reg_dir);
+        if !reg_norm.is_empty() && dir_norm == reg_norm {
+            return false;
+        }
+    }
+    // MSI bundle resources (`icons/file_icon.ico`, `resources/dicts/`) are only
+    // installed by the MSI package and never exist in the portable ZIP.
+    if exe_dir.join("icons").join("file_icon.ico").is_file()
+        || exe_dir.join("resources").join("dicts").is_dir()
+    {
+        return false;
+    }
+    // Portable README marker from release.yml.
+    if let Ok(readme) = fs::read_to_string(exe_dir.join("README.txt")) {
+        if readme.to_ascii_lowercase().contains("portable build") {
+            return true;
+        }
+    }
+    // Without an explicit portable marker (`data/` or portable `README.txt`),
+    // assume an installed MSI build rather than hijacking custom install paths.
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+pub fn is_windows_portable_install(
+    exe_path: &Path,
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    local_app_data: Option<&str>,
+) -> bool {
+    is_windows_portable_install_with_registry(
+        exe_path,
+        program_files,
+        program_files_x86,
+        local_app_data,
+        &[],
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registered_install_dirs() -> Vec<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    let mut dirs = Vec::new();
+    let mut push_val = |val: Result<String, _>| {
+        if let Ok(s) = val {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                dirs.push(trimmed.to_string());
+            }
+        }
+    };
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok(key) = hklm.open_subkey(r"Software\zhitong\SoloMD") {
+        push_val(key.get_value::<String, _>("InstallDir"));
+        push_val(key.get_value::<String, _>(""));
+    }
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey(r"Software\zhitong\SoloMD") {
+        push_val(key.get_value::<String, _>("InstallDir"));
+        push_val(key.get_value::<String, _>(""));
+    }
+    if let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SoloMD")
+    {
+        push_val(key.get_value::<String, _>("InstallLocation"));
+    }
+
+    dirs
+}
+
+#[cfg(target_os = "windows")]
+fn running_as_windows_portable() -> bool {
+    if super::portable::root().is_some() {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let pf = std::env::var("ProgramFiles").ok();
+    let pf86 = std::env::var("ProgramFiles(x86)").ok();
+    let local = std::env::var("LOCALAPPDATA").ok();
+    let reg_dirs = windows_registered_install_dirs();
+    is_windows_portable_install_with_registry(
+        &exe,
+        pf.as_deref(),
+        pf86.as_deref(),
+        local.as_deref(),
+        &reg_dirs,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn running_as_windows_portable() -> bool {
+    false
+}
+
+/// #740 — Extract a downloaded Windows portable ZIP into `stage_dir`, flattening
+/// an optional single top-level directory, and verify `SoloMD.exe` is present.
+#[cfg(any(target_os = "windows", test))]
+pub fn extract_portable_zip_to_stage(
+    zip_path: &Path,
+    stage_dir: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let file = fs::File::open(zip_path).map_err(|e| format!("open portable zip failed: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("invalid portable zip: {e}"))?;
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+    fs::create_dir_all(stage_dir).map_err(|e| format!("create portable stage dir failed: {e}"))?;
+
+    let mut extracted_exe: Option<std::path::PathBuf> = None;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("read portable zip entry failed: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        let segs: Vec<&str> = raw_name
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segs.is_empty() || segs.iter().any(|s| *s == "..") {
+            continue;
+        }
+        // Only take the leaf filename (portable zip ships SoloMD.exe, solomd-mcp.exe, README.txt).
+        // Never overwrite or touch any `data/` directory!
+        let leaf = *segs.last().unwrap();
+        if segs.iter().any(|s| s.eq_ignore_ascii_case("data")) {
+            continue;
+        }
+        let allowed = leaf.eq_ignore_ascii_case("SoloMD.exe")
+            || leaf.eq_ignore_ascii_case("solomd-mcp.exe")
+            || leaf.eq_ignore_ascii_case("README.txt");
+        if !allowed {
+            continue;
+        }
+        let target = stage_dir.join(leaf);
+        let mut out = fs::File::create(&target)
+            .map_err(|e| format!("create staged file {leaf} failed: {e}"))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("extract staged file {leaf} failed: {e}"))?;
+        if leaf.eq_ignore_ascii_case("SoloMD.exe") {
+            extracted_exe = Some(target);
+        }
+    }
+    extracted_exe.ok_or_else(|| "portable zip does not contain SoloMD.exe".to_string())
+}
+
+/// #789 — Linux package installation format so auto-updates download the matching
+/// package format (`.deb` / `.rpm` / `.flatpak` / `.AppImage`) instead of always
+/// hardcoding `.AppImage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum LinuxPackageKind {
+    AppImage,
+    Deb,
+    Rpm,
+    Flatpak,
+}
+
+#[allow(dead_code)]
+fn linux_installer_asset_name(clean_ver: &str, is_arm64: bool, kind: LinuxPackageKind) -> String {
+    match (kind, is_arm64) {
+        (LinuxPackageKind::Deb, true) => format!("SoloMD_{clean_ver}_arm64.deb"),
+        (LinuxPackageKind::Deb, false) => format!("SoloMD_{clean_ver}_amd64.deb"),
+        (LinuxPackageKind::Rpm, true) => format!("SoloMD-{clean_ver}-1.aarch64.rpm"),
+        (LinuxPackageKind::Rpm, false) => format!("SoloMD-{clean_ver}-1.x86_64.rpm"),
+        (LinuxPackageKind::Flatpak, true) => format!("SoloMD_{clean_ver}_aarch64.flatpak"),
+        (LinuxPackageKind::Flatpak, false) => format!("SoloMD_{clean_ver}_x86_64.flatpak"),
+        (LinuxPackageKind::AppImage, true) => format!("SoloMD_{clean_ver}_aarch64.AppImage"),
+        (LinuxPackageKind::AppImage, false) => format!("SoloMD_{clean_ver}_amd64.AppImage"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_package_kind() -> LinuxPackageKind {
+    if std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some() {
+        return LinuxPackageKind::AppImage;
+    }
+    if std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists() {
+        return LinuxPackageKind::Flatpak;
+    }
+    let exe_candidates: Vec<String> = {
+        let mut v = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            v.push(exe.to_string_lossy().into_owned());
+            if let Ok(canon) = fs::canonicalize(&exe) {
+                let c_str = canon.to_string_lossy().into_owned();
+                if !v.contains(&c_str) {
+                    v.push(c_str);
+                }
+            }
+        }
+        v
+    };
+    for exe_path in &exe_candidates {
+        if let Ok(out) = std::process::Command::new("dpkg").args(["-S", exe_path]).output() {
+            if out.status.success() {
+                return LinuxPackageKind::Deb;
+            }
+        }
+    }
+    for exe_path in &exe_candidates {
+        if let Ok(out) = std::process::Command::new("rpm").args(["-qf", exe_path]).output() {
+            if out.status.success() {
+                return LinuxPackageKind::Rpm;
+            }
+        }
+    }
+    // Fallback for system-installed binaries where symlink paths didn't match dpkg/rpm -S/-qf
+    if exe_candidates
+        .iter()
+        .any(|p| p.starts_with("/usr/bin/") || p.starts_with("/usr/local/bin/"))
+    {
+        for pkg in ["solomd", "SoloMD"] {
+            if let Ok(out) = std::process::Command::new("dpkg-query")
+                .args(["-W", "-f=${Status}", pkg])
+                .output()
+            {
+                if out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains("install ok installed")
+                {
+                    return LinuxPackageKind::Deb;
+                }
+            }
+        }
+        for pkg in ["solomd", "SoloMD"] {
+            if let Ok(out) = std::process::Command::new("rpm").args(["-q", pkg]).output() {
+                if out.status.success() {
+                    return LinuxPackageKind::Rpm;
+                }
+            }
+        }
+    }
+    LinuxPackageKind::AppImage
+}
+
+fn installer_asset_name(clean_ver: &str, portable_win: bool) -> Option<String> {
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
+        if portable_win {
+            return Some(format!("SoloMD_{clean_ver}_arm64-portable.zip"));
+        }
         return Some(format!("SoloMD_{clean_ver}_arm64_en-US.msi"));
     }
     #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
     {
+        if portable_win {
+            return Some(format!("SoloMD_{clean_ver}_x64-portable.zip"));
+        }
         return Some(format!("SoloMD_{clean_ver}_x64_en-US.msi"));
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = portable_win;
         return Some(format!("SoloMD_{clean_ver}_universal.dmg"));
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(target_os = "linux")]
     {
-        return Some(format!("SoloMD_{clean_ver}_aarch64.AppImage"));
-    }
-    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-    {
-        return Some(format!("SoloMD_{clean_ver}_amd64.AppImage"));
+        let _ = portable_win;
+        let kind = detect_linux_package_kind();
+        return Some(linux_installer_asset_name(
+            clean_ver,
+            cfg!(target_arch = "aarch64"),
+            kind,
+        ));
     }
     #[cfg(target_os = "android")]
     {
+        let _ = portable_win;
         return Some(format!("SoloMD_{clean_ver}_arm64-v8a.apk"));
     }
     #[allow(unreachable_code)]
@@ -3209,6 +4425,212 @@ pub fn cancel_update_download() {
     UPDATE_CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[allow(dead_code)]
+fn ps_string_expr(s: &str) -> String {
+    // Windows PowerShell 5.1 treats Unicode curly apostrophes as single-quote
+    // delimiters inside `'...'`. Fall back to UTF-8 Base64 decoding when curly
+    // quotes or control characters are present; otherwise emit a clean
+    // single-quoted literal (which never expands `$`, `%`, backticks, `&`, or `\`).
+    let needs_b64 = s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\r' | '\n' | '\0'
+        )
+    });
+    if needs_b64 {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+        format!(
+            "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))"
+        )
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
+#[allow(dead_code)]
+fn encode_windows_powershell_script(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16_le: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16_le)
+}
+
+#[cfg(target_os = "windows")]
+fn clean_windows_path_for_script(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('"', "");
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_powershell_exe() -> std::path::PathBuf {
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let full = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if full.is_file() {
+            return full;
+        }
+    }
+    std::path::PathBuf::from("powershell.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_powershell_helper(script: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    let encoded = encode_windows_powershell_script(script);
+    let ps_exe = windows_powershell_exe();
+    let args = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        &encoded,
+    ];
+    // #826 — Detach into its own process group (and break away from any parent
+    // Job Object when permitted) so calling `app.exit(0)` right after spawning
+    // can never terminate the update/relaunch helper mid-flight.
+    std::process::Command::new(&ps_exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .or_else(|_| {
+            std::process::Command::new(&ps_exe)
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+                .spawn()
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Discussion #816 / #826 / Unicode-path fix — Build a PowerShell helper script
+/// (launched via `-EncodedCommand` UTF-16LE so Chinese/non-ASCII paths in both
+/// the install directory and `%TEMP%` are never mangled by `cmd.exe`'s OEM/GBK
+/// codepage) that swaps a portable installation in place after `pid` exits and
+/// optionally relaunches `SoloMD.exe`.
+#[allow(dead_code)]
+fn build_windows_portable_update_script(
+    pid: u32,
+    stage_str: &str,
+    exe_dir_str: &str,
+    target_exe_str: &str,
+    zip_str: &str,
+    auto_relaunch: bool,
+) -> String {
+    let stage_expr = ps_string_expr(stage_str);
+    let exe_dir_expr = ps_string_expr(exe_dir_str);
+    let target_exe_expr = ps_string_expr(target_exe_str);
+    let zip_expr = ps_string_expr(zip_str);
+    let relaunch_block = if auto_relaunch {
+        "if (Test-Path -LiteralPath $targetExe -PathType Leaf) {\n\
+         \x20 Start-Process -FilePath $targetExe -WorkingDirectory $exeDir\n\
+         \x20 Start-Sleep -Milliseconds 1500\n\
+         \x20 if (-not (Get-Process -Name 'SoloMD' -ErrorAction SilentlyContinue)) {\n\
+         \x20   Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + $targetExe + '\"')\n\
+         \x20 }\n\
+         }\n"
+    } else {
+        ""
+    };
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         $stage = {stage_expr}\n\
+         $exeDir = {exe_dir_expr}\n\
+         $targetExe = {target_exe_expr}\n\
+         $zip = {zip_expr}\n\
+         Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue\n\
+         $srcExe = Join-Path $stage 'SoloMD.exe'\n\
+         for ($r = 0; $r -lt 10; $r++) {{\n\
+         \x20 try {{\n\
+         \x20   Copy-Item -LiteralPath $srcExe -Destination $targetExe -Force -ErrorAction Stop\n\
+         \x20   break\n\
+         \x20 }} catch {{\n\
+         \x20   Start-Sleep -Seconds 1\n\
+         \x20 }}\n\
+         }}\n\
+         foreach ($extra in @('solomd-mcp.exe', 'README.txt')) {{\n\
+         \x20 $src = Join-Path $stage $extra\n\
+         \x20 if (Test-Path -LiteralPath $src -PathType Leaf) {{\n\
+         \x20   Copy-Item -LiteralPath $src -Destination (Join-Path $exeDir $extra) -Force -ErrorAction SilentlyContinue\n\
+         \x20 }}\n\
+         }}\n\
+         {relaunch_block}\
+         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue\n\
+         Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue\n"
+    )
+}
+
+/// Discussion #816 / #826 / Unicode-path fix — Build a PowerShell helper script
+/// (launched via `-EncodedCommand` UTF-16LE so Chinese/non-ASCII paths in both
+/// the install directory and `%TEMP%` are never mangled by `cmd.exe`'s OEM/GBK
+/// codepage) that waits for `pid` to exit, runs `msiexec.exe /i` synchronously,
+/// and automatically relaunches `SoloMD.exe` when installation succeeds (exit
+/// code 0 or 3010).
+#[allow(dead_code)]
+fn build_windows_msi_update_script(
+    pid: u32,
+    msi_str: &str,
+    target_exe_str: &str,
+    auto_relaunch: bool,
+) -> String {
+    let msi_expr = ps_string_expr(msi_str);
+    let target_exe_expr = ps_string_expr(target_exe_str);
+    if !auto_relaunch {
+        return format!(
+            "$ErrorActionPreference = 'SilentlyContinue'\n\
+             $msi = {msi_expr}\n\
+             Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue\n\
+             Start-Process -FilePath 'msiexec.exe' -ArgumentList ('/i \"' + $msi + '\"')\n"
+        );
+    }
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         $msi = {msi_expr}\n\
+         $targetExe = {target_exe_expr}\n\
+         Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue\n\
+         $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList ('/i \"' + $msi + '\"') -Wait -PassThru\n\
+         if ($p -and ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)) {{\n\
+         \x20 Start-Sleep -Milliseconds 1200\n\
+         \x20 if (-not (Get-Process -Name 'SoloMD' -ErrorAction SilentlyContinue)) {{\n\
+         \x20   $candidates = @()\n\
+         \x20   foreach ($regPath in @('HKLM:\\Software\\zhitong\\SoloMD', 'HKCU:\\Software\\zhitong\\SoloMD')) {{\n\
+         \x20     $regDir = (Get-ItemProperty -Path $regPath -Name 'InstallDir' -ErrorAction SilentlyContinue).InstallDir\n\
+         \x20     if (-not [string]::IsNullOrWhiteSpace($regDir)) {{\n\
+         \x20       $candidates += (Join-Path $regDir.Trim('\"') 'SoloMD.exe')\n\
+         \x20     }}\n\
+         \x20   }}\n\
+         \x20   if (-not [string]::IsNullOrWhiteSpace($targetExe)) {{ $candidates += $targetExe }}\n\
+         \x20   if ($env:ProgramFiles) {{ $candidates += (Join-Path $env:ProgramFiles 'SoloMD\\SoloMD.exe') }}\n\
+         \x20   if (${{env:ProgramFiles(x86)}}) {{ $candidates += (Join-Path ${{env:ProgramFiles(x86)}} 'SoloMD\\SoloMD.exe') }}\n\
+         \x20   if ($env:LOCALAPPDATA) {{ $candidates += (Join-Path $env:LOCALAPPDATA 'SoloMD\\SoloMD.exe') }}\n\
+         \x20   foreach ($cand in $candidates) {{\n\
+         \x20     if (Test-Path -LiteralPath $cand -PathType Leaf) {{\n\
+         \x20       $candDir = Split-Path -Parent $cand\n\
+         \x20       Start-Process -FilePath $cand -WorkingDirectory $candDir\n\
+         \x20       Start-Sleep -Milliseconds 1500\n\
+         \x20       if (-not (Get-Process -Name 'SoloMD' -ErrorAction SilentlyContinue)) {{\n\
+         \x20         Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + $cand + '\"')\n\
+         \x20       }}\n\
+         \x20       break\n\
+         \x20     }}\n\
+         \x20   }}\n\
+         \x20 }}\n\
+         }}\n"
+    )
+}
+
 /// Download the platform installer for `version` (switching to Gitee automatically
 /// when the visitor is in China, with cross-mirror fallback between Gitee and GitHub)
 /// and launch the installer directly.
@@ -3216,6 +4638,7 @@ pub fn cancel_update_download() {
 pub async fn download_and_install_update(
     version: String,
     prefer_cn: bool,
+    auto_relaunch: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     use futures_util::StreamExt;
@@ -3230,7 +4653,8 @@ pub async fn download_and_install_update(
         return Err("empty version".to_string());
     }
     let tag = format!("v{clean_ver}");
-    let asset_name = installer_asset_name(&clean_ver)
+    let is_portable_win = running_as_windows_portable();
+    let asset_name = installer_asset_name(&clean_ver, is_portable_win)
         .ok_or_else(|| "direct update installer not supported on this platform".to_string())?;
 
     let client = reqwest::Client::builder()
@@ -3398,14 +4822,76 @@ pub async fn download_and_install_update(
         return Err(last_err);
     }
 
+    let should_relaunch = auto_relaunch.unwrap_or(true);
+
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("msiexec")
-            .arg("/i")
-            .arg(&dest_path)
-            .spawn()
-            .map_err(|e| format!("failed to launch MSI installer: {e}"))?;
+        let pid = std::process::id();
+        if is_portable_win {
+            // #740 / Discussion #816 — Windows portable in-place update: extract
+            // the downloaded portable zip to a temp staging directory, spawn a
+            // detached UTF-16LE PowerShell helper that waits for this PID to
+            // exit, replaces SoloMD.exe (and solomd-mcp.exe / README.txt) in
+            // place without touching `data/`, cleans up temp files, and
+            // relaunches if enabled.
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("locate current portable exe failed: {e}"))?;
+            let exe_dir = current_exe
+                .parent()
+                .ok_or_else(|| "current portable exe has no parent directory".to_string())?;
+            let stage_dir = std::env::temp_dir().join(format!("solomd-portable-stage-{pid}"));
+            let _ = extract_portable_zip_to_stage(&dest_path, &stage_dir)?;
+
+            let exe_dir_str = clean_windows_path_for_script(exe_dir);
+            let stage_str = clean_windows_path_for_script(&stage_dir);
+            let zip_str = clean_windows_path_for_script(&dest_path);
+            let target_exe_str = clean_windows_path_for_script(&current_exe);
+            let script = build_windows_portable_update_script(
+                pid,
+                &stage_str,
+                &exe_dir_str,
+                &target_exe_str,
+                &zip_str,
+                should_relaunch,
+            );
+            spawn_windows_powershell_helper(&script)
+                .map_err(|e| format!("launch portable update helper failed: {e}"))?;
+
+            let app_for_exit = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                app_for_exit.exit(0);
+            });
+            return Ok(format!("portable:{}", target_exe_str));
+        }
+
+        if should_relaunch {
+            // Discussion #816 — Spawn a detached UTF-16LE PowerShell MSI helper
+            // that waits for this PID to exit cleanly, runs `msiexec.exe /i`
+            // synchronously, and automatically relaunches SoloMD when
+            // installation completes (exit code 0 or 3010).
+            let target_exe_str = std::env::current_exe()
+                .ok()
+                .map(|p| clean_windows_path_for_script(&p))
+                .unwrap_or_default();
+            let msi_str = clean_windows_path_for_script(&dest_path);
+            let script = build_windows_msi_update_script(pid, &msi_str, &target_exe_str, true);
+            spawn_windows_powershell_helper(&script)
+                .map_err(|e| format!("failed to launch MSI update helper: {e}"))?;
+        } else {
+            std::process::Command::new("msiexec")
+                .arg("/i")
+                .arg(&dest_path)
+                .spawn()
+                .map_err(|e| format!("failed to launch MSI installer: {e}"))?;
+        }
+        let app_for_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            app_for_exit.exit(0);
+        });
     }
+    let _ = should_relaunch;
 
     #[cfg(target_os = "macos")]
     {
@@ -3418,7 +4904,7 @@ pub async fn download_and_install_update(
     #[cfg(target_os = "linux")]
     {
         #[cfg(unix)]
-        {
+        if asset_name.ends_with(".AppImage") {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o755));
         }
@@ -3487,6 +4973,924 @@ pub fn convert_image_format_inner(
         other => return Err(format!("unsupported target image format: {other}")),
     }
     Ok(out)
+}
+
+// ============================================================================
+// #759 (upgraded) — Unused workspace assets scanner & recycle-bin cleanup
+// Supports SoloMD `_assets/`, `*.assets/`, user-configured attachment folders,
+// common Obsidian/Typora attachment dirs, and optional loose workspace images.
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnusedAssetEntry {
+    pub rel_path: String,
+    pub name: String,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub is_image: bool,
+    pub bucket: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnusedAssetsScanResult {
+    pub scanned_assets: usize,
+    pub scanned_notes: usize,
+    pub unused: Vec<UnusedAssetEntry>,
+    pub total_unused_bytes: u64,
+    pub scanned_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupAssetsResult {
+    pub deleted: Vec<String>,
+    pub failed: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_skipped_workspace_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".solomd"
+            | ".solomd-sync"
+            | ".solomd-versions"
+            | "node_modules"
+            | ".obsidian"
+            | ".trash"
+            | "target"
+            | "dist"
+            | "build"
+    )
+}
+
+fn is_image_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico" | "tif" | "tiff")
+    )
+}
+
+fn is_common_attachment_ext(path: &Path) -> bool {
+    if is_image_ext(path) {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "pdf"
+                | "mp3"
+                | "wav"
+                | "m4a"
+                | "ogg"
+                | "flac"
+                | "mp4"
+                | "webm"
+                | "mov"
+                | "mkv"
+                | "zip"
+                | "rar"
+                | "7z"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+                | "epub"
+        )
+    )
+}
+
+fn is_note_like_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "md"
+                | "markdown"
+                | "mdx"
+                | "txt"
+                | "html"
+                | "htm"
+                | "canvas"
+                | "base"
+                | "yml"
+                | "yaml"
+                | "css"
+        )
+    )
+}
+
+fn normalize_extra_asset_dirs(extra_asset_dirs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in extra_asset_dirs {
+        let cleaned = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        // Extract static directory segments from custom templates such as `./images/${filename}/`.
+        for seg in cleaned.split('/') {
+            let s = seg.trim();
+            if s.is_empty() || s == "." || s == ".." || s.contains("${") || s.contains(':') {
+                continue;
+            }
+            let lower = s.to_lowercase();
+            if !out.iter().any(|x| x == &lower) {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AssetLocationMatch {
+    /// Dedicated SoloMD / Typora / user-configured attachment dir (`_assets`, `*.assets`, or extra_asset_dirs)
+    Dedicated(String),
+    /// Common Obsidian / Markdown attachment dir (`assets`, `attachments`, `images`, `img`, `media`, `附件`, `图片`...)
+    Common(String),
+}
+
+fn match_asset_dir_component(rel: &Path, extra_dirs_lower: &[String]) -> Option<AssetLocationMatch> {
+    let parent = rel.parent()?;
+    for comp in parent.components() {
+        let std::path::Component::Normal(os) = comp else {
+            continue;
+        };
+        let seg = os.to_string_lossy();
+        let seg_lower = seg.to_lowercase();
+        if seg_lower == "_assets"
+            || (seg_lower.ends_with(".assets") && seg_lower.len() > ".assets".len())
+            || extra_dirs_lower.iter().any(|d| d == &seg_lower)
+        {
+            return Some(AssetLocationMatch::Dedicated(seg.into_owned()));
+        }
+        if matches!(
+            seg_lower.as_str(),
+            "assets"
+                | "attachments"
+                | "attachment"
+                | "images"
+                | "img"
+                | "media"
+                | "pics"
+                | "pictures"
+                | "附件"
+                | "图片"
+        ) {
+            return Some(AssetLocationMatch::Common(seg.into_owned()));
+        }
+    }
+    None
+}
+
+fn classify_asset_candidate(
+    rel: &Path,
+    extra_dirs_lower: &[String],
+    include_workspace_images: bool,
+) -> Option<String> {
+    if is_note_like_ext(rel) {
+        return None;
+    }
+    match match_asset_dir_component(rel, extra_dirs_lower) {
+        Some(AssetLocationMatch::Dedicated(dir_name)) => Some(dir_name),
+        Some(AssetLocationMatch::Common(dir_name)) => {
+            if is_common_attachment_ext(rel) {
+                Some(dir_name)
+            } else {
+                None
+            }
+        }
+        None => {
+            if include_workspace_images && is_image_ext(rel) {
+                Some(".".to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn scan_unused_assets_with_options(
+    workspace: &str,
+    extra_asset_dirs: &[String],
+    include_workspace_images: bool,
+) -> Result<UnusedAssetsScanResult, String> {
+    let ws = PathBuf::from(workspace.trim());
+    if !ws.is_dir() {
+        return Err("工作区目录不存在".into());
+    }
+    let ws_canon = fs::canonicalize(&ws).unwrap_or(ws);
+    let extra_dirs_lower = normalize_extra_asset_dirs(extra_asset_dirs);
+
+    let mut asset_candidates: Vec<UnusedAssetEntry> = Vec::new();
+    let mut note_paths: Vec<PathBuf> = Vec::new();
+    let mut scanned_dirs_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for entry in walkdir::WalkDir::new(&ws_canon)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                if is_skipped_workspace_dir(&name) {
+                    return false;
+                }
+            }
+            true
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&ws_canon) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_note_like_ext(entry.path()) {
+            note_paths.push(entry.path().to_path_buf());
+            continue;
+        }
+        if let Some(bucket) =
+            classify_asset_candidate(rel, &extra_dirs_lower, include_workspace_images)
+        {
+            scanned_dirs_set.insert(bucket.clone());
+            let meta = entry.metadata().ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_ms = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            asset_candidates.push(UnusedAssetEntry {
+                rel_path: rel_str,
+                name,
+                size,
+                modified_ms,
+                is_image: is_image_ext(entry.path()),
+                bucket,
+            });
+        }
+    }
+
+    let scanned_assets = asset_candidates.len();
+    let scanned_notes = note_paths.len();
+    let scanned_dirs: Vec<String> = scanned_dirs_set.into_iter().collect();
+    if asset_candidates.is_empty() {
+        return Ok(UnusedAssetsScanResult {
+            scanned_assets: 0,
+            scanned_notes,
+            unused: Vec::new(),
+            total_unused_bytes: 0,
+            scanned_dirs,
+        });
+    }
+
+    // Build a single lowercase reference corpus from both raw and percent-decoded note contents
+    // (with `\` normalized to `/`) so `![alt](_assets/foo%20bar.png)`, `![alt](assets\foo.png)`,
+    // `![[foo bar.png]]`, frontmatter covers, and HTML `<img src="...">` are all recognized.
+    let mut corpus = String::new();
+    for np in &note_paths {
+        if let Ok(bytes) = fs::read(np) {
+            let text = String::from_utf8_lossy(&bytes);
+            let lower_raw = text.to_lowercase().replace('\\', "/");
+            corpus.push_str(&lower_raw);
+            corpus.push('\n');
+            if lower_raw.contains('%') {
+                corpus.push_str(&percent_decode_lossy(&lower_raw).to_lowercase());
+                corpus.push('\n');
+            }
+        }
+    }
+
+    let mut unused: Vec<UnusedAssetEntry> = asset_candidates
+        .into_iter()
+        .filter(|asset| {
+            let name_lower = asset.name.to_lowercase();
+            let rel_lower = asset.rel_path.to_lowercase();
+            !corpus.contains(&name_lower) && !corpus.contains(&rel_lower)
+        })
+        .collect();
+
+    unused.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    let total_unused_bytes: u64 = unused.iter().map(|u| u.size).sum();
+
+    Ok(UnusedAssetsScanResult {
+        scanned_assets,
+        scanned_notes,
+        unused,
+        total_unused_bytes,
+        scanned_dirs,
+    })
+}
+
+#[allow(dead_code)]
+pub fn scan_unused_assets_inner(workspace: &str) -> Result<UnusedAssetsScanResult, String> {
+    scan_unused_assets_with_options(workspace, &[], false)
+}
+
+pub fn cleanup_unused_assets_with_options(
+    workspace: &str,
+    rel_paths: &[String],
+    extra_asset_dirs: &[String],
+    allow_workspace_images: bool,
+) -> Result<CleanupAssetsResult, String> {
+    let ws = PathBuf::from(workspace.trim());
+    if !ws.is_dir() {
+        return Err("工作区目录不存在".into());
+    }
+    let ws_canon = fs::canonicalize(&ws).map_err(|e| format!("无法访问工作区: {e}"))?;
+    let extra_dirs_lower = normalize_extra_asset_dirs(extra_asset_dirs);
+
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    let mut freed_bytes = 0u64;
+
+    for raw_rel in rel_paths {
+        let clean = raw_rel.trim().replace('\\', "/");
+        let rel = Path::new(&clean);
+        if clean.is_empty()
+            || rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || classify_asset_candidate(rel, &extra_dirs_lower, allow_workspace_images).is_none()
+        {
+            failed.push(format!("{clean}: 非法附件路径（仅允许清理受保护附件目录内文件或孤立图片）"));
+            continue;
+        }
+        let target = ws_canon.join(rel);
+        let Ok(target_canon) = fs::canonicalize(&target) else {
+            failed.push(format!("{clean}: 文件不存在"));
+            continue;
+        };
+        if !target_canon.starts_with(&ws_canon) || !target_canon.is_file() {
+            failed.push(format!("{clean}: 超出工作区范围或非普通文件"));
+            continue;
+        }
+        let size = fs::metadata(&target_canon).map(|m| m.len()).unwrap_or(0);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let remove_res = trash::delete(&target_canon)
+            .map_err(|e| e.to_string())
+            .or_else(|_| fs::remove_file(&target_canon).map_err(|e| e.to_string()));
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let remove_res = fs::remove_file(&target_canon).map_err(|e| e.to_string());
+
+        match remove_res {
+            Ok(()) => {
+                deleted.push(clean);
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+            Err(e) => failed.push(format!("{clean}: {e}")),
+        }
+    }
+
+    Ok(CleanupAssetsResult {
+        deleted,
+        failed,
+        freed_bytes,
+    })
+}
+
+#[allow(dead_code)]
+pub fn cleanup_unused_assets_inner(
+    workspace: &str,
+    rel_paths: &[String],
+) -> Result<CleanupAssetsResult, String> {
+    cleanup_unused_assets_with_options(workspace, rel_paths, &[], false)
+}
+
+#[tauri::command]
+pub async fn scan_unused_assets(
+    workspace: String,
+    extra_asset_dirs: Option<Vec<String>>,
+    include_workspace_images: Option<bool>,
+) -> Result<UnusedAssetsScanResult, String> {
+    let extra = extra_asset_dirs.unwrap_or_default();
+    let include_loose = include_workspace_images.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_unused_assets_with_options(&workspace, &extra, include_loose)
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cleanup_unused_assets(
+    workspace: String,
+    rel_paths: Vec<String>,
+    extra_asset_dirs: Option<Vec<String>>,
+    allow_workspace_images: Option<bool>,
+) -> Result<CleanupAssetsResult, String> {
+    let extra = extra_asset_dirs.unwrap_or_default();
+    let allow_loose = allow_workspace_images.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        cleanup_unused_assets_with_options(&workspace, &rel_paths, &extra, allow_loose)
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))?
+}
+
+// ============================================================================
+// #751 — Opt-in local fenced code block runner (Rust-side process execution)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeRunResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub runtime: String,
+}
+
+fn truncate_output_lines(raw: &str, max_lines: usize) -> (String, bool) {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    if lines.len() <= max_lines {
+        return (lines.join("\n"), false);
+    }
+    let kept = lines[..max_lines].join("\n");
+    (kept, true)
+}
+
+fn read_capped_stream<R: std::io::Read>(mut reader: R, max_bytes: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut capped = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = n.min(max_bytes - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        capped = true;
+                    }
+                } else {
+                    capped = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), capped)
+}
+
+struct TempScriptGuard(PathBuf);
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub fn run_code_block_inner(
+    language: &str,
+    code: &str,
+    workspace: Option<&str>,
+    timeout_sec: Option<u64>,
+    max_lines: Option<usize>,
+) -> Result<CodeRunResult, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (language, code, workspace, timeout_sec, max_lines);
+        return Err("移动端暂不支持本机运行代码块".into());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let lang = language.trim().to_ascii_lowercase();
+        let timeout = Duration::from_secs(timeout_sec.unwrap_or(10).clamp(1, 60));
+        let line_cap = max_lines.unwrap_or(200).clamp(10, 2000);
+        const MAX_STREAM_BYTES: usize = 128 * 1024;
+
+        let (ext, candidates): (&str, Vec<(&str, Vec<&str>)>) = match lang.as_str() {
+            "python" | "py" | "python3" => {
+                #[cfg(target_os = "windows")]
+                let c = vec![("python", vec![]), ("py", vec!["-3"]), ("python3", vec![])];
+                #[cfg(not(target_os = "windows"))]
+                let c = vec![("python3", vec![]), ("python", vec![])];
+                ("py", c)
+            }
+            "javascript" | "js" | "mjs" | "node" => ("mjs", vec![("node", vec![])]),
+            "typescript" | "ts" => (
+                "ts",
+                vec![
+                    ("node", vec!["--experimental-strip-types"]),
+                    ("tsx", vec![]),
+                    ("ts-node", vec![]),
+                ],
+            ),
+            "bash" | "sh" | "shell" | "zsh" => {
+                #[cfg(target_os = "windows")]
+                let c = vec![("bash", vec![]), ("sh", vec![])];
+                #[cfg(not(target_os = "windows"))]
+                let c = vec![("bash", vec![]), ("sh", vec![])];
+                ("sh", c)
+            }
+            "powershell" | "ps1" | "pwsh" => (
+                "ps1",
+                vec![
+                    ("pwsh", vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]),
+                    ("powershell", vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]),
+                ],
+            ),
+            "cmd" | "bat" => ("bat", vec![("cmd", vec!["/C"])]),
+            "ruby" | "rb" => ("rb", vec![("ruby", vec![])]),
+            "go" | "golang" => ("go", vec![("go", vec!["run"])]),
+            "php" => ("php", vec![("php", vec![])]),
+            "lua" => ("lua", vec![("lua", vec![])]),
+            other => {
+                return Err(format!(
+                    "暂不支持运行语言「{other}」（支持：python / javascript / typescript / bash / powershell / cmd / ruby / go / php / lua）"
+                ));
+            }
+        };
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let script_path = std::env::temp_dir().join(format!(
+            "solomd_run_{}_{}.{}",
+            std::process::id(),
+            nonce,
+            ext
+        ));
+        fs::write(&script_path, code.as_bytes())
+            .map_err(|e| format!("写入临时脚本失败: {e}"))?;
+        let _guard = TempScriptGuard(script_path.clone());
+
+        let cwd = workspace
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+
+        let start = Instant::now();
+        let mut spawned: Option<(std::process::Child, String)> = None;
+        let mut last_err = String::new();
+        for (bin, prefix_args) in &candidates {
+            let mut cmd = Command::new(bin);
+            for arg in prefix_args {
+                cmd.arg(arg);
+            }
+            cmd.arg(&script_path);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(ref dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            match cmd.spawn() {
+                Ok(child) => {
+                    spawned = Some((child, (*bin).to_string()));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{bin}: {e}");
+                }
+            }
+        }
+
+        let Some((mut child, runtime)) = spawned else {
+            let tried: Vec<&str> = candidates.iter().map(|(b, _)| *b).collect();
+            return Err(format!(
+                "未在系统 PATH 中找到可用运行时（已尝试：{}；错误：{}）",
+                tried.join(" / "),
+                last_err
+            ));
+        };
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_handle = std::thread::spawn(move || {
+            stdout_pipe
+                .map(|r| read_capped_stream(r, MAX_STREAM_BYTES))
+                .unwrap_or_else(|| (String::new(), false))
+        });
+        let err_handle = std::thread::spawn(move || {
+            stderr_pipe
+                .map(|r| read_capped_stream(r, MAX_STREAM_BYTES))
+                .unwrap_or_else(|| (String::new(), false))
+        });
+
+        let mut timed_out = false;
+        let exit_code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        let (raw_stdout, out_capped) = out_handle.join().unwrap_or_else(|_| (String::new(), false));
+        let (raw_stderr, err_capped) = err_handle.join().unwrap_or_else(|_| (String::new(), false));
+        let (stdout, out_trunc) = truncate_output_lines(&raw_stdout, line_cap);
+        let (stderr, err_trunc) = truncate_output_lines(&raw_stderr, line_cap);
+
+        Ok(CodeRunResult {
+            stdout,
+            stderr,
+            exit_code,
+            timed_out,
+            truncated: out_capped || err_capped || out_trunc || err_trunc,
+            duration_ms: start.elapsed().as_millis() as u64,
+            runtime,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn run_code_block(
+    language: String,
+    code: String,
+    workspace: Option<String>,
+    timeout_sec: Option<u64>,
+    max_lines: Option<usize>,
+) -> Result<CodeRunResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_code_block_inner(&language, &code, workspace.as_deref(), timeout_sec, max_lines)
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))?
+}
+
+/// #794 — Request item for consolidating a note's external or temp-dir images
+/// into the note's configured attachments folder.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConsolidateImageItem {
+    pub source_path: String,
+    pub target_dir: String,
+    pub preferred_name: String,
+    /// When `true` AND `source_path` is inside the OS temp directory, the source
+    /// file is removed after a verified copy. Files outside the OS temp dir are
+    /// always copied (never deleted) to protect user originals.
+    #[serde(default)]
+    pub move_source: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsolidateImageResultItem {
+    pub source_path: String,
+    pub final_name: String,
+    pub final_path: String,
+    pub moved: bool,
+    pub reused: bool,
+    pub skipped_missing: bool,
+}
+
+fn is_path_inside_os_temp(path: &Path) -> bool {
+    let temp_root = std::env::temp_dir();
+    let canon_temp = std::fs::canonicalize(&temp_root).unwrap_or(temp_root);
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon_path.starts_with(&canon_temp)
+}
+
+fn sanitize_asset_filename(name: &str) -> String {
+    let leaf = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image.png");
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "image.png".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn consolidate_note_images_inner(
+    items: Vec<ConsolidateImageItem>,
+) -> Result<Vec<ConsolidateImageResultItem>, String> {
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let src = PathBuf::from(item.source_path.trim());
+        if !src.is_file() {
+            results.push(ConsolidateImageResultItem {
+                source_path: item.source_path,
+                final_name: String::new(),
+                final_path: String::new(),
+                moved: false,
+                reused: false,
+                skipped_missing: true,
+            });
+            continue;
+        }
+        let target_dir = PathBuf::from(item.target_dir.trim());
+        if target_dir.as_os_str().is_empty() {
+            return Err("Target attachments directory is empty".into());
+        }
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Failed to create attachments dir {}: {e}", target_dir.display()))?;
+
+        let safe_name = sanitize_asset_filename(&item.preferred_name);
+        let src_bytes = fs::read(&src)
+            .map_err(|e| format!("Failed to read source image {}: {e}", src.display()))?;
+
+        // Check if source is already inside target_dir (same canonical path)
+        let canon_src = fs::canonicalize(&src).ok();
+        let canon_target_dir = fs::canonicalize(&target_dir).ok();
+        if let (Some(cs), Some(ctd)) = (&canon_src, &canon_target_dir) {
+            if cs.parent() == Some(ctd.as_path()) {
+                let existing_name = cs
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&safe_name)
+                    .to_string();
+                results.push(ConsolidateImageResultItem {
+                    source_path: item.source_path,
+                    final_name: existing_name,
+                    final_path: cs.to_string_lossy().into_owned(),
+                    moved: false,
+                    reused: true,
+                    skipped_missing: false,
+                });
+                continue;
+            }
+        }
+
+        // Deduplicate filename: reuse if identical bytes exist; otherwise suffix `-1`, `-2`, …
+        let (stem, ext) = match safe_name.rfind('.') {
+            Some(dot) if dot > 0 => (&safe_name[..dot], &safe_name[dot..]),
+            _ => (safe_name.as_str(), ""),
+        };
+        let mut final_name = safe_name.clone();
+        let mut dest = target_dir.join(&final_name);
+        let mut reused = false;
+        let mut counter = 1usize;
+        while dest.exists() {
+            if let Ok(existing) = fs::read(&dest) {
+                if existing == src_bytes {
+                    reused = true;
+                    break;
+                }
+            }
+            final_name = format!("{stem}-{counter}{ext}");
+            dest = target_dir.join(&final_name);
+            counter += 1;
+            if counter > 9999 {
+                return Err(format!("Too many colliding files for {safe_name}"));
+            }
+        }
+
+        if !reused {
+            fs::write(&dest, &src_bytes)
+                .map_err(|e| format!("Failed to write consolidated image {}: {e}", dest.display()))?;
+        }
+
+        let mut moved = false;
+        if item.move_source && is_path_inside_os_temp(&src) {
+            let dest_canon = fs::canonicalize(&dest).ok();
+            if dest_canon.is_none() || dest_canon != canon_src {
+                if fs::remove_file(&src).is_ok() {
+                    moved = true;
+                }
+            }
+        }
+
+        results.push(ConsolidateImageResultItem {
+            source_path: item.source_path,
+            final_name,
+            final_path: dest.to_string_lossy().into_owned(),
+            moved,
+            reused,
+            skipped_missing: false,
+        });
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn consolidate_note_images(
+    items: Vec<ConsolidateImageItem>,
+) -> Result<Vec<ConsolidateImageResultItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || consolidate_note_images_inner(items))
+        .await
+        .map_err(|e| format!("join: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetsFilePayload {
+    pub path: String,
+    pub content: Option<String>,
+}
+
+fn snippets_file_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = super::portable::app_config_dir(app.path())
+        .map_err(|e| format!("resolve app config dir failed: {e}"))?;
+    Ok(dir.join("snippets.json"))
+}
+
+/// Read the mirrored `snippets.json` from SoloMD's config directory (portable
+/// `<exe>/data/config/snippets.json` or OS app config dir) so users can back up
+/// or copy snippets directly between machines without touching WebView storage.
+#[tauri::command]
+pub fn read_snippets_file(app: tauri::AppHandle) -> Result<SnippetsFilePayload, String> {
+    let path = snippets_file_path(&app)?;
+    let content = match fs::read_to_string(&path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("read snippets.json failed: {e}")),
+    };
+    Ok(SnippetsFilePayload {
+        path: path.to_string_lossy().into_owned(),
+        content,
+    })
+}
+
+/// Atomically mirror user snippets to `snippets.json` in SoloMD's config dir.
+#[tauri::command]
+pub fn write_snippets_file(app: tauri::AppHandle, content: String) -> Result<String, String> {
+    let path = snippets_file_path(&app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create snippets config dir failed: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("write snippets temp file failed: {e}"))?;
+    if let Err(rename_err) = fs::rename(&tmp, &path) {
+        fs::write(&path, content.as_bytes())
+            .map_err(|e| format!("write snippets.json failed ({rename_err}): {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -3685,6 +6089,11 @@ mod v523_regression_tests {
         let reloaded = Document::load(&pdf_path).unwrap();
         let catalog = reloaded.catalog().unwrap();
         let outlines_id = catalog.get(b"Outlines").unwrap().as_reference().unwrap();
+        // #773 — Catalog must declare /PageMode /UseOutlines so viewers auto-open bookmarks
+        assert_eq!(
+            catalog.get(b"PageMode").unwrap().as_name().unwrap(),
+            b"UseOutlines"
+        );
         let outlines_dict = reloaded.get_dictionary(outlines_id).unwrap();
         assert_eq!(outlines_dict.get(b"Count").unwrap().as_i64().unwrap(), 3);
         let first_id = outlines_dict.get(b"First").unwrap().as_reference().unwrap();
@@ -3701,6 +6110,59 @@ mod v523_regression_tests {
         let child_dest = reloaded.get_dictionary(child_id).unwrap().get(b"Dest").unwrap().as_array().unwrap();
         let child_y = child_dest[3].as_float().expect("child bookmark /XYZ top Y must be numeric");
         assert!(child_y < top_y, "mid-page heading must have lower PDF Y than top-of-page heading");
+    }
+
+    #[test]
+    fn issue_768_textpack_edit_repack_and_reextract_persists_markdown_and_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("0909（实盘验证）_笔记.textpack");
+        let src_asset = dir.path().join("chart.png");
+        let fake_png = b"\x89PNG\r\n\x1a\nFAKE_IMAGE_DATA_768";
+        fs::write(&src_asset, fake_png).unwrap();
+
+        // 1. Initial archive creation
+        repack_textpack_inner(
+            &archive.to_string_lossy(),
+            "# 初始标题\n\n![图1](assets/chart.png)\n",
+            &[("chart.png".to_string(), src_asset.to_string_lossy().to_string())],
+        )
+        .unwrap();
+
+        // 2. Extract to temp workdir (simulating openPath on .textpack)
+        let work1 = dir.path().join("work1");
+        let md1 = extract_textpack_inner(
+            &archive.to_string_lossy(),
+            &work1.to_string_lossy(),
+            "0909（实盘验证）_笔记",
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&md1).unwrap().contains("初始标题"));
+        assert_eq!(fs::read(work1.join("assets/chart.png")).unwrap(), fake_png);
+
+        // 3. Edit & repack back to the SAME .textpack archive
+        let updated_md = "# 实盘验证更新\n\n新增记录内容\n\n![图1](assets/chart.png)\n";
+        repack_textpack_inner(
+            &archive.to_string_lossy(),
+            updated_md,
+            &[(
+                "chart.png".to_string(),
+                work1.join("assets/chart.png").to_string_lossy().to_string(),
+            )],
+        )
+        .unwrap();
+
+        // 4. Re-extract into a fresh workdir (simulating close + reopen)
+        let work2 = dir.path().join("work2");
+        let md2 = extract_textpack_inner(
+            &archive.to_string_lossy(),
+            &work2.to_string_lossy(),
+            "0909（实盘验证）_笔记",
+        )
+        .unwrap();
+        let reopened = fs::read_to_string(&md2).unwrap();
+        assert!(reopened.contains("实盘验证更新"));
+        assert!(reopened.contains("新增记录内容"));
+        assert_eq!(fs::read(work2.join("assets/chart.png")).unwrap(), fake_png);
     }
 
     #[test]
@@ -3730,5 +6192,611 @@ mod v523_regression_tests {
         assert_eq!(updated.len(), 1);
         let index = fs::read_to_string(dir.path().join("index.md")).unwrap();
         assert!(index.contains("第9篇：打包、安全与部署/note.md"));
+    }
+
+    #[test]
+    fn issue_724_cleanup_temp_dir_scoped_to_solomd_textpack_root() {
+        let root = std::env::temp_dir().join("solomd-textpack");
+        let work = root.join(format!("unit-test-{}", std::process::id()));
+        fs::create_dir_all(work.join("assets")).unwrap();
+        fs::write(work.join("note.md"), "# temp\n").unwrap();
+
+        // Refuses the root folder itself and any directory outside it.
+        assert!(cleanup_temp_dir_inner(root.to_string_lossy().to_string()).is_err());
+        let outside = tempfile::tempdir().unwrap();
+        assert!(cleanup_temp_dir_inner(outside.path().to_string_lossy().to_string()).is_err());
+        assert!(outside.path().exists());
+
+        // Permanently removes a valid child directory under <temp>/solomd-textpack.
+        cleanup_temp_dir_inner(work.to_string_lossy().to_string()).unwrap();
+        assert!(!work.exists());
+        // Idempotent when already removed.
+        cleanup_temp_dir_inner(work.to_string_lossy().to_string()).unwrap();
+    }
+
+    #[test]
+    fn issue_735_chunked_binary_write_and_header_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("中文目录").join("large export.docx");
+        let path_str = target.to_string_lossy().to_string();
+
+        // Percent-decoding UTF-8 header paths (spaces + CJK)
+        let encoded = "C%3A%2FUsers%2F%E6%B5%8B%E8%AF%95%2Fdoc%201.docx";
+        assert_eq!(
+            percent_decode_header(encoded).unwrap(),
+            "C:/Users/测试/doc 1.docx"
+        );
+
+        // Multi-chunk write: first chunk creates/truncates, subsequent chunks append
+        write_binary_file_chunk_inner(&path_str, b"PK\x03\x04chunk1", false).unwrap();
+        write_binary_file_chunk_inner(&path_str, b"-chunk2", true).unwrap();
+        write_binary_file_chunk_inner(&path_str, b"-chunk3", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"PK\x03\x04chunk1-chunk2-chunk3");
+
+        // Re-writing with append=false truncates cleanly
+        write_binary_file_chunk_inner(&path_str, b"fresh", false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn issue_735_extract_textpack_streams_markdown_and_assets_without_traversal() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("big-bundle.textpack");
+        {
+            let file = fs::File::create(&archive_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("info.json", opts).unwrap();
+            zip.write_all(br#"{"version":2,"type":"net.daringfireball.markdown"}"#)
+                .unwrap();
+            zip.start_file("text.markdown", opts).unwrap();
+            zip.write_all(b"# Big Note\n\n![](./assets/photo.png)\n<img src=\"./assets/pic.jpg\" />\n")
+                .unwrap();
+            zip.start_file("assets/photo.png", opts).unwrap();
+            zip.write_all(b"\x89PNG\r\n\x1a\nFAKEPNG").unwrap();
+            zip.start_file("assets/pic.jpg", opts).unwrap();
+            zip.write_all(b"\xff\xd8\xffFAKEJPG").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let work_dir = dir.path().join("out");
+        let md_path = extract_textpack_inner(
+            &archive_path.to_string_lossy(),
+            &work_dir.to_string_lossy(),
+            "big-bundle",
+        )
+        .unwrap();
+        let md = fs::read_to_string(&md_path).unwrap();
+        assert!(md.contains("![](assets/photo.png)"));
+        assert!(md.contains("<img src=\"assets/pic.jpg\" />"));
+        assert_eq!(
+            fs::read(work_dir.join("assets").join("photo.png")).unwrap(),
+            b"\x89PNG\r\n\x1a\nFAKEPNG"
+        );
+        assert_eq!(
+            fs::read(work_dir.join("assets").join("pic.jpg")).unwrap(),
+            b"\xff\xd8\xffFAKEJPG"
+        );
+    }
+
+    #[test]
+    fn issue_740_windows_portable_detection_and_zip_extraction() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Portable folder with `data/` directory is always detected as portable
+        let portable_dir = dir.path().join("MyPortable");
+        fs::create_dir_all(portable_dir.join("data")).unwrap();
+        let exe = portable_dir.join("SoloMD.exe");
+        fs::write(&exe, b"old").unwrap();
+        assert!(is_windows_portable_install(
+            &exe,
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Users\u\AppData\Local"),
+        ));
+
+        // 2. MSI under Program Files & NSIS under LocalAppData\SoloMD are NOT portable
+        assert!(!is_windows_portable_install(
+            Path::new(r"C:\Program Files\SoloMD\SoloMD.exe"),
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Users\u\AppData\Local"),
+        ));
+        assert!(!is_windows_portable_install(
+            Path::new(r"C:\Users\u\AppData\Local\SoloMD\SoloMD.exe"),
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Users\u\AppData\Local"),
+        ));
+
+        // 3. Asset name switches to -portable.zip when portable_win is true on Windows
+        #[cfg(target_os = "windows")]
+        {
+            let p_name = installer_asset_name("5.4.7", true).unwrap();
+            assert!(p_name.ends_with("-portable.zip"), "got {p_name}");
+            let m_name = installer_asset_name("5.4.7", false).unwrap();
+            assert!(m_name.ends_with(".msi"), "got {m_name}");
+        }
+
+        // 4. Zip extraction stages SoloMD.exe & solomd-mcp.exe and ignores any data/ entry
+        let zip_path = dir.path().join("SoloMD_5.4.7_x64-portable.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("SoloMD.exe", opts).unwrap();
+            zip.write_all(b"NEW_EXE_BYTES").unwrap();
+            zip.start_file("solomd-mcp.exe", opts).unwrap();
+            zip.write_all(b"NEW_MCP_BYTES").unwrap();
+            zip.start_file("data/evil.txt", opts).unwrap();
+            zip.write_all(b"SHOULD_NOT_EXTRACT").unwrap();
+            zip.finish().unwrap();
+        }
+        let stage = dir.path().join("stage");
+        let staged_exe = extract_portable_zip_to_stage(&zip_path, &stage).unwrap();
+        assert_eq!(fs::read(&staged_exe).unwrap(), b"NEW_EXE_BYTES");
+        assert_eq!(fs::read(stage.join("solomd-mcp.exe")).unwrap(), b"NEW_MCP_BYTES");
+        assert!(!stage.join("data").exists());
+    }
+
+    #[test]
+    fn atomic_write_preserves_original_on_failure_and_protects_lnk() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.md");
+        let original = "# Important Note\n\nDo not lose this content.\n";
+        write_file_inner(
+            note.to_string_lossy().into_owned(),
+            original.to_string(),
+            "UTF-8".to_string(),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&note).unwrap(), original);
+
+        // No leftover temp save files after a clean atomic write.
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".solomd-save-"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp file should be cleaned up");
+
+        // Read-only file: save returns Err and original bytes remain completely intact (never truncated to 0).
+        let mut perms = fs::metadata(&note).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&note, perms).unwrap();
+        let err = write_file_inner(
+            note.to_string_lossy().into_owned(),
+            "overwritten".to_string(),
+            "UTF-8".to_string(),
+        );
+        assert!(err.is_err(), "read-only file must fail save");
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            original,
+            "failed save must never truncate or empty original file"
+        );
+        let mut restore = fs::metadata(&note).unwrap().permissions();
+        restore.set_readonly(false);
+        fs::set_permissions(&note, restore).unwrap();
+
+        // `.lnk` shortcut file: write_file_inner refuses to overwrite shortcut binary.
+        let shortcut = dir.path().join("note.md.lnk");
+        let lnk_bytes = b"L\x00\x00\x00fake-shortcut-payload";
+        fs::write(&shortcut, lnk_bytes).unwrap();
+        let lnk_err = write_file_inner(
+            shortcut.to_string_lossy().into_owned(),
+            "# oops".to_string(),
+            "UTF-8".to_string(),
+        );
+        assert!(lnk_err.is_err(), "must refuse overwriting .lnk shortcut");
+        assert_eq!(fs::read(&shortcut).unwrap(), lnk_bytes);
+    }
+
+    #[test]
+    fn issue_789_linux_installer_asset_names_match_release_packaging() {
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", false, LinuxPackageKind::Deb),
+            "SoloMD_5.4.12_amd64.deb"
+        );
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", true, LinuxPackageKind::Deb),
+            "SoloMD_5.4.12_arm64.deb"
+        );
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", false, LinuxPackageKind::Rpm),
+            "SoloMD-5.4.12-1.x86_64.rpm"
+        );
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", true, LinuxPackageKind::Rpm),
+            "SoloMD-5.4.12-1.aarch64.rpm"
+        );
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", false, LinuxPackageKind::Flatpak),
+            "SoloMD_5.4.12_x86_64.flatpak"
+        );
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", true, LinuxPackageKind::Flatpak),
+            "SoloMD_5.4.12_aarch64.flatpak"
+        );
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", false, LinuxPackageKind::AppImage),
+            "SoloMD_5.4.12_amd64.AppImage"
+        );
+        assert_eq!(
+            linux_installer_asset_name("5.4.12", true, LinuxPackageKind::AppImage),
+            "SoloMD_5.4.12_aarch64.AppImage"
+        );
+    }
+
+    #[test]
+    fn discussion_816_windows_msi_and_portable_update_scripts_support_auto_relaunch_toggle() {
+        let msi_on = build_windows_msi_update_script(
+            4242,
+            r"C:\Users\张三\AppData\Local\Temp\SoloMD_5.5.3_x64.msi",
+            r"D:\软件\solomd\已安装\SoloMD.exe",
+            true,
+        );
+        assert!(msi_on.contains("Wait-Process -Id 4242"));
+        assert!(msi_on.contains(r"$msi = 'C:\Users\张三\AppData\Local\Temp\SoloMD_5.5.3_x64.msi'"));
+        assert!(msi_on.contains(r"$targetExe = 'D:\软件\solomd\已安装\SoloMD.exe'"));
+        assert!(msi_on.contains("Start-Process -FilePath 'msiexec.exe'"));
+        assert!(msi_on.contains("$p.ExitCode -eq 0 -or $p.ExitCode -eq 3010"));
+        assert!(msi_on.contains(r"HKLM:\Software\zhitong\SoloMD"));
+        assert!(msi_on.contains(r"SoloMD\SoloMD.exe"));
+        assert!(msi_on.contains("Test-Path -LiteralPath $cand -PathType Leaf"));
+        assert!(msi_on.contains("Get-Process -Name 'SoloMD'"));
+        assert!(msi_on.contains("-WorkingDirectory $candDir"));
+        assert!(msi_on.contains("Start-Process -FilePath 'explorer.exe'"));
+        // HKLM InstallDir must be prioritized before stale $targetExe (#826)
+        assert!(
+            msi_on.find(r"HKLM:\Software\zhitong\SoloMD").unwrap()
+                < msi_on.find("$candidates += $targetExe").unwrap()
+        );
+
+        let wxs = include_str!("../wix/main.wxs");
+        assert!(wxs.contains(r#""[WindowsFolder]explorer.exe" "[!Path]""#));
+        assert!(wxs.contains("AUTOLAUNCHAPP AND NOT REMOVE"));
+
+        // EncodedCommand round-trips Chinese paths cleanly via UTF-16LE Base64
+        let encoded = encode_windows_powershell_script(&msi_on);
+        use base64::Engine as _;
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .unwrap();
+        let utf16_units: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&utf16_units).unwrap();
+        assert_eq!(decoded, msi_on);
+
+        let msi_off = build_windows_msi_update_script(
+            4242,
+            r"C:\Temp\SoloMD_5.5.3_x64.msi",
+            r"D:\软件\solomd\已安装\SoloMD.exe",
+            false,
+        );
+        assert!(!msi_off.contains("$p.ExitCode"));
+        assert!(msi_off.contains("Start-Process -FilePath 'msiexec.exe'"));
+
+        let port_on = build_windows_portable_update_script(
+            9001,
+            r"C:\Users\张三\Temp\stage",
+            r"D:\软件\SoloMD 便携版",
+            r"D:\软件\SoloMD 便携版\SoloMD.exe",
+            r"C:\Users\张三\Temp\SoloMD.zip",
+            true,
+        );
+        assert!(port_on.contains("Wait-Process -Id 9001"));
+        assert!(port_on.contains(r"$targetExe = 'D:\软件\SoloMD 便携版\SoloMD.exe'"));
+        assert!(port_on.contains("Copy-Item -LiteralPath $srcExe -Destination $targetExe -Force"));
+        assert!(port_on.contains("Start-Process -FilePath $targetExe"));
+
+        let port_off = build_windows_portable_update_script(
+            9001,
+            r"C:\Temp\stage",
+            r"D:\SoloMD",
+            r"D:\SoloMD\SoloMD.exe",
+            r"C:\Temp\SoloMD.zip",
+            false,
+        );
+        assert!(!port_off.contains("Start-Process -FilePath $targetExe"));
+
+        // Curly apostrophe in path falls back to Base64 UTF-8 expression safely
+        let curly = ps_string_expr("D:\\User\u{2019}s Notes\\SoloMD.exe");
+        assert!(curly.contains("FromBase64String"));
+    }
+
+    #[test]
+    fn custom_directory_windows_msi_is_not_misdetected_as_portable() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Custom Chinese MSI directory without `data/` or portable README -> NOT portable
+        let custom_msi = dir.path().join("软件").join("solomd").join("已安装");
+        fs::create_dir_all(&custom_msi).unwrap();
+        let custom_exe = custom_msi.join("SoloMD.exe");
+        fs::write(&custom_exe, b"exe").unwrap();
+        assert!(
+            !is_windows_portable_install(
+                &custom_exe,
+                Some(r"C:\Program Files"),
+                Some(r"C:\Program Files (x86)"),
+                Some(r"C:\Users\u\AppData\Local"),
+            ),
+            "custom-path MSI install without portable markers must NOT be treated as portable"
+        );
+
+        // 2. Registered MSI InstallDir still wins even if an earlier buggy portable update dropped README.txt
+        let poisoned_msi = dir.path().join("CustomMsiWithStrayReadme");
+        fs::create_dir_all(&poisoned_msi).unwrap();
+        let poisoned_exe = poisoned_msi.join("SoloMD.exe");
+        fs::write(&poisoned_exe, b"exe").unwrap();
+        fs::write(
+            poisoned_msi.join("README.txt"),
+            "SoloMD 5.5.2 — portable build (x64)",
+        )
+        .unwrap();
+        assert!(
+            !is_windows_portable_install_with_registry(
+                &poisoned_exe,
+                Some(r"C:\Program Files"),
+                Some(r"C:\Program Files (x86)"),
+                Some(r"C:\Users\u\AppData\Local"),
+                &[poisoned_msi.to_string_lossy().into_owned()],
+            ),
+            "registered MSI InstallDir must override stray portable README.txt"
+        );
+
+        // 3. MSI bundled resources (`resources/dicts` or `icons/file_icon.ico`) also override stray README.txt
+        let msi_resources = dir.path().join("CustomMsiWithResources");
+        fs::create_dir_all(msi_resources.join("resources").join("dicts")).unwrap();
+        let res_exe = msi_resources.join("SoloMD.exe");
+        fs::write(&res_exe, b"exe").unwrap();
+        fs::write(
+            msi_resources.join("README.txt"),
+            "SoloMD 5.5.2 — portable build (x64)",
+        )
+        .unwrap();
+        assert!(
+            !is_windows_portable_install(
+                &res_exe,
+                Some(r"C:\Program Files"),
+                Some(r"C:\Program Files (x86)"),
+                Some(r"C:\Users\u\AppData\Local"),
+            ),
+            "MSI bundled resources must prevent false portable classification"
+        );
+
+        // 4. Genuine portable zip (README.txt with "portable build", no MSI resources, not registered) -> portable
+        let genuine_portable = dir.path().join("SoloMD_5.5.3_x64-portable");
+        fs::create_dir_all(&genuine_portable).unwrap();
+        let portable_exe = genuine_portable.join("SoloMD.exe");
+        fs::write(&portable_exe, b"exe").unwrap();
+        fs::write(
+            genuine_portable.join("README.txt"),
+            "SoloMD 5.5.3 — portable build (x64)\nJust run SoloMD.exe.",
+        )
+        .unwrap();
+        assert!(
+            is_windows_portable_install_with_registry(
+                &portable_exe,
+                Some(r"C:\Program Files"),
+                Some(r"C:\Program Files (x86)"),
+                Some(r"C:\Users\u\AppData\Local"),
+                &[r"C:\Program Files\SoloMD".to_string()],
+            ),
+            "genuine portable zip with README.txt must still be detected as portable"
+        );
+    }
+
+    #[test]
+    fn issue_759_scan_and_cleanup_unused_assets_protects_referenced_and_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        fs::create_dir_all(ws.join("_assets")).unwrap();
+        fs::create_dir_all(ws.join("sub/_assets")).unwrap();
+
+        fs::write(ws.join("_assets/used_img.png"), b"png1").unwrap();
+        fs::write(ws.join("_assets/used space.png"), b"png2").unwrap();
+        fs::write(ws.join("_assets/orphan_old.png"), b"old_unused_bytes").unwrap();
+        fs::write(ws.join("sub/_assets/wiki_ref.pdf"), b"pdf1").unwrap();
+        fs::write(ws.join("sub/_assets/orphan_sub.zip"), b"zip_unused").unwrap();
+
+        fs::write(
+            ws.join("note.md"),
+            "![a](_assets/used_img.png)\n![b](_assets/used%20space.png)\n![[wiki_ref.pdf]]\n",
+        )
+        .unwrap();
+
+        let ws_str = ws.to_string_lossy().to_string();
+        let scan = scan_unused_assets_inner(&ws_str).unwrap();
+        assert_eq!(scan.scanned_assets, 5);
+        assert_eq!(scan.scanned_notes, 1);
+        let unused_rels: Vec<&str> = scan.unused.iter().map(|u| u.rel_path.as_str()).collect();
+        assert_eq!(unused_rels.len(), 2);
+        assert!(unused_rels.contains(&"_assets/orphan_old.png"));
+        assert!(unused_rels.contains(&"sub/_assets/orphan_sub.zip"));
+
+        // Refuse deleting note files outside `_assets/` or parent traversal paths
+        let res = cleanup_unused_assets_inner(
+            &ws_str,
+            &[
+                "note.md".into(),
+                "../escape.png".into(),
+                "_assets/orphan_old.png".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(res.deleted, vec!["_assets/orphan_old.png".to_string()]);
+        assert_eq!(res.failed.len(), 2);
+        assert!(ws.join("note.md").exists(), "notes must never be deleted");
+        assert!(!ws.join("_assets/orphan_old.png").exists());
+        assert!(ws.join("_assets/used_img.png").exists());
+    }
+
+    #[test]
+    fn unused_assets_upgraded_scans_per_file_obsidian_custom_and_loose_images_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        fs::create_dir_all(ws.join("guide.assets")).unwrap();
+        fs::create_dir_all(ws.join("attachments")).unwrap();
+        fs::create_dir_all(ws.join("assets")).unwrap();
+        fs::create_dir_all(ws.join("my_uploads/note1")).unwrap();
+
+        // per-file *.assets/
+        fs::write(ws.join("guide.assets/used_perfile.png"), b"pf1").unwrap();
+        fs::write(ws.join("guide.assets/orphan_perfile.webp"), b"pf2").unwrap();
+        // Obsidian common dirs (`attachments/`, `assets/`) — note & code files inside must NEVER be flagged!
+        fs::write(ws.join("attachments/win_used.png"), b"att1").unwrap();
+        fs::write(ws.join("attachments/orphan_att.jpg"), b"att2").unwrap();
+        fs::write(ws.join("assets/keep_note.md"), "# Keep me\n").unwrap();
+        fs::write(ws.join("assets/script.js"), "console.log('keep');\n").unwrap();
+        // Custom template folder `./my_uploads/${filename}/`
+        fs::write(ws.join("my_uploads/note1/orphan_custom.png"), b"cust1").unwrap();
+        // Loose images sitting next to markdown notes
+        fs::write(ws.join("loose_used.png"), b"l1").unwrap();
+        fs::write(ws.join("loose_orphan.png"), b"l2").unwrap();
+
+        fs::write(
+            ws.join("guide.md"),
+            "![pf](guide.assets/used_perfile.png)\n![w](attachments\\win_used.png)\n![l](./loose_used.png)\n",
+        )
+        .unwrap();
+
+        let ws_str = ws.to_string_lossy().to_string();
+        let extra = vec!["./my_uploads/${filename}/".to_string()];
+
+        // 1) Default mode (include_workspace_images = false): scans *.assets, attachments, custom dir, NOT loose images
+        let scan_default = scan_unused_assets_with_options(&ws_str, &extra, false).unwrap();
+        let rels_default: Vec<&str> = scan_default
+            .unused
+            .iter()
+            .map(|u| u.rel_path.as_str())
+            .collect();
+        assert!(rels_default.contains(&"guide.assets/orphan_perfile.webp"));
+        assert!(rels_default.contains(&"attachments/orphan_att.jpg"));
+        assert!(rels_default.contains(&"my_uploads/note1/orphan_custom.png"));
+        assert!(!rels_default.contains(&"loose_orphan.png"));
+        assert!(!rels_default.contains(&"assets/keep_note.md"));
+        assert!(!rels_default.contains(&"assets/script.js"));
+        assert!(!rels_default.contains(&"attachments/win_used.png"));
+
+        // 2) With include_workspace_images = true: also finds loose_orphan.png (but protects loose_used.png & notes)
+        let scan_loose = scan_unused_assets_with_options(&ws_str, &extra, true).unwrap();
+        let rels_loose: Vec<&str> = scan_loose
+            .unused
+            .iter()
+            .map(|u| u.rel_path.as_str())
+            .collect();
+        assert!(rels_loose.contains(&"loose_orphan.png"));
+        assert!(!rels_loose.contains(&"loose_used.png"));
+        assert!(scan_loose.unused.iter().find(|u| u.rel_path == "loose_orphan.png").unwrap().is_image);
+
+        // 3) Cleanup deletes approved orphans across custom/per-file/loose and still refuses notes & code files
+        let cleanup = cleanup_unused_assets_with_options(
+            &ws_str,
+            &[
+                "guide.assets/orphan_perfile.webp".into(),
+                "my_uploads/note1/orphan_custom.png".into(),
+                "loose_orphan.png".into(),
+                "assets/keep_note.md".into(),
+                "assets/script.js".into(),
+            ],
+            &extra,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cleanup.deleted.len(), 3);
+        assert_eq!(cleanup.failed.len(), 2);
+        assert!(ws.join("assets/keep_note.md").exists());
+        assert!(ws.join("assets/script.js").exists());
+        assert!(!ws.join("loose_orphan.png").exists());
+    }
+
+    #[test]
+    fn issue_751_run_code_block_executes_truncates_and_rejects_unknown_lang() {
+        let err = run_code_block_inner("brainfuck", "+++", None, Some(2), Some(20));
+        assert!(err.is_err());
+
+        // Use node (always available in dev/CI) to test real execution, stdout/stderr, and truncation
+        if let Ok(res) = run_code_block_inner(
+            "javascript",
+            "for (let i = 1; i <= 15; i++) console.log('line-' + i); console.error('warn-1');",
+            None,
+            Some(5),
+            Some(10),
+        ) {
+            assert_eq!(res.exit_code, Some(0));
+            assert!(!res.timed_out);
+            assert!(res.truncated, "15 lines must truncate at max_lines=10");
+            assert_eq!(res.stdout.lines().count(), 10);
+            assert!(res.stderr.contains("warn-1"));
+        }
+    }
+
+    #[test]
+    fn issue_794_consolidate_note_images_moves_temp_copies_external_and_deduplicates() {
+        let work_dir = tempfile::tempdir().unwrap();
+        let target_dir = work_dir.path().join("mynote.assets");
+
+        // 1) Temp image inside OS temp dir -> should be MOVED (deleted from temp)
+        let temp_sub = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let temp_img = temp_sub.path().join("drop.png");
+        fs::write(&temp_img, b"temp-png-bytes").unwrap();
+
+        // 2) External non-temp image (simulate in work_dir, pretend move_source=true to verify safety)
+        // Note: work_dir itself is inside std::env::temp_dir() when using tempfile::tempdir(),
+        // so test move_source=false for external copy preservation and move_source=true for temp move!
+        let ext_dir = work_dir.path().join("external");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_img = ext_dir.join("photo.png");
+        fs::write(&ext_img, b"external-png-bytes").unwrap();
+
+        // 3) Pre-existing colliding file with DIFFERENT bytes -> should suffix `-1`
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("photo.png"), b"other-existing-photo").unwrap();
+
+        let results = consolidate_note_images_inner(vec![
+            ConsolidateImageItem {
+                source_path: temp_img.to_string_lossy().into_owned(),
+                target_dir: target_dir.to_string_lossy().into_owned(),
+                preferred_name: "drop.png".into(),
+                move_source: true,
+            },
+            ConsolidateImageItem {
+                source_path: ext_img.to_string_lossy().into_owned(),
+                target_dir: target_dir.to_string_lossy().into_owned(),
+                preferred_name: "photo.png".into(),
+                move_source: false,
+            },
+            ConsolidateImageItem {
+                source_path: work_dir.path().join("missing.png").to_string_lossy().into_owned(),
+                target_dir: target_dir.to_string_lossy().into_owned(),
+                preferred_name: "missing.png".into(),
+                move_source: false,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(results.len(), 3);
+        // Temp file moved
+        assert_eq!(results[0].final_name, "drop.png");
+        assert!(results[0].moved);
+        assert!(!temp_img.exists(), "temp image should be removed after verified move");
+        assert_eq!(fs::read(target_dir.join("drop.png")).unwrap(), b"temp-png-bytes");
+
+        // External file copied & deduplicated to photo-1.png; original preserved
+        assert_eq!(results[1].final_name, "photo-1.png");
+        assert!(!results[1].moved);
+        assert!(ext_img.exists(), "external original image must never be deleted");
+        assert_eq!(fs::read(target_dir.join("photo-1.png")).unwrap(), b"external-png-bytes");
+
+        // Missing file skipped gracefully
+        assert!(results[2].skipped_missing);
     }
 }

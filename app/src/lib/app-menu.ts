@@ -95,6 +95,7 @@ export interface MenuState {
     neighborhood: boolean;
     tags: boolean;
     tasks: boolean;
+    snippets?: boolean;
     types: boolean;
     history: boolean;
     savedViews: boolean;
@@ -193,6 +194,8 @@ export function buildAppMenu(ctx: MenuContext): TopMenu[] {
     sep,
     item('file.import', t('menubar.importDocs')),
     item('image.uploadLocalImages', t('menubar.uploadLocalImages')),
+    item('image.consolidateLocalImages', t('imageConsolidate.menuLabel')),
+    item('workspace.cleanUnusedAssets', t('unusedAssets.title')),
     {
       type: 'submenu',
       id: 'export',
@@ -427,6 +430,7 @@ export function buildAppMenu(ctx: MenuContext): TopMenu[] {
         item('view.toggleNeighborhood', t('menubar.paneNeighborhood'), { checked: state.panes.neighborhood }),
         item('view.toggleTagsPanel', t('menubar.paneTags'), { checked: state.panes.tags }),
         item('view.toggleTasksPanel', t('menubar.paneTasks'), { checked: state.panes.tasks }),
+        item('view.toggleSnippets', t('menubar.paneSnippets'), { checked: !!state.panes.snippets }),
         item('view.toggleTypesPanel', t('menubar.paneTypes'), { checked: state.panes.types }),
         item('view.toggleHistoryPanel', t('menubar.paneHistory'), { checked: state.panes.history }),
         item('views.toggle', t('menubar.paneSavedViews'), { checked: state.panes.savedViews }),
@@ -509,7 +513,20 @@ export function buildAppMenu(ctx: MenuContext): TopMenu[] {
     item('help.markdown', t('menubar.mdHelp')),
     item('help.shortcuts', t('menubar.helpShortcuts')),
     item('help.cli', t('menubar.helpCli')),
-    item('help.welcomeTour', t('menubar.welcomeTour')),
+    {
+      type: 'submenu',
+      id: 'help.welcomeTour',
+      label: t('menubar.welcomeTour'),
+      items: [
+        item('help.tourWelcome', t('menubar.tourWelcome')),
+        item('help.tourSyntax', t('menubar.tourSyntax')),
+        item('help.tourLiveEdit', t('menubar.tourLiveEdit')),
+        item('help.tourSlideshow', t('menubar.tourSlideshow')),
+      ],
+    },
+    sep,
+    item('help.openLogDir', t('menubar.openLogDir')),
+    item('help.exportLogs', t('menubar.exportLogs')),
     ...(ctx.updateCheckAvailable ? [sep, item('help.checkUpdate', t('menubar.checkUpdate'))] : []),
     sep,
     // Inside Help the context is clear, so Windows / Linux say just "About"

@@ -307,16 +307,32 @@ function onResizeStart(e: MouseEvent) {
 function onWindowClick() {
   recentOpen.value = false;
 }
+function onWindowPointerDown(e: MouseEvent) {
+  if (!recentOpen.value) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('.sb__menu')) return;
+  recentOpen.value = false;
+}
+function onGlobalCloseMenus(e: Event) {
+  const except = (e as CustomEvent<{ except?: string }>).detail?.except;
+  if (except !== 'sidebar-recent') recentOpen.value = false;
+}
 function onWindowKey(e: KeyboardEvent) {
   if (e.key === 'Escape') recentOpen.value = false;
 }
 onMounted(() => {
   window.addEventListener('click', onWindowClick);
+  window.addEventListener('mousedown', onWindowPointerDown, true);
+  window.addEventListener('contextmenu', onWindowPointerDown, true);
   window.addEventListener('keydown', onWindowKey);
+  window.addEventListener('solomd:close-menus', onGlobalCloseMenus);
 });
 onBeforeUnmount(() => {
   window.removeEventListener('click', onWindowClick);
+  window.removeEventListener('mousedown', onWindowPointerDown, true);
+  window.removeEventListener('contextmenu', onWindowPointerDown, true);
   window.removeEventListener('keydown', onWindowKey);
+  window.removeEventListener('solomd:close-menus', onGlobalCloseMenus);
 });
 </script>
 
@@ -767,11 +783,14 @@ onBeforeUnmount(() => {
 }
 
 /* ── middle (scrolls) ── */
+/* #748 — Own BOTH vertical and horizontal scrolling on .sb__scroll so the
+   horizontal scrollbar stays anchored at the bottom edge of the visible
+   sidebar viewport even when the vertical scrollbar is not at the bottom. */
 .sb__scroll {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: auto;
   display: flex;
   flex-direction: column;
   /* styles/scrollbars.css owns the thin bars. Setting the standard
@@ -781,6 +800,8 @@ onBeforeUnmount(() => {
 }
 .sb__nav {
   flex: none;
+  position: sticky;
+  left: 0;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -1272,14 +1293,37 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 2px;
 }
+/* #815 — Virtual Workspace rows stack filename + source repo subtitle vertically;
+   override the single-line 30px height on .sb__row so text never overlaps. */
+.sb__virtual-item .sb__row {
+  height: auto;
+  min-height: 30px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.sb__virtual-item .sb__row-main {
+  height: auto;
+  min-height: 0;
+  align-items: flex-start;
+}
+.sb__virtual-item .sb__row-icon {
+  margin-top: 2px;
+}
 .sb__virtual-text {
   display: flex;
   flex-direction: column;
+  gap: 2px;
   min-width: 0;
   flex: 1;
+  line-height: 1.3;
+}
+.sb__virtual-text .sb__row-label {
+  flex: 0 0 auto;
+  line-height: 1.35;
 }
 .sb__virtual-sub {
   font-size: 11px;
+  line-height: 1.25;
   color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;

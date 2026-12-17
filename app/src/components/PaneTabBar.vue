@@ -10,8 +10,9 @@ import { useWorkspaceStore } from '../stores/workspace';
 import { useFiles } from '../composables/useFiles';
 import { requestRevealInTree } from '../composables/useFileTreeReveal';
 import { shortcutLabel } from '../lib/keybindings';
-import { revealLabelKey, usesCommandKey } from '../lib/platform';
+import { isMobile, revealLabelKey, usesCommandKey } from '../lib/platform';
 import { displayTabTitle, displayTabTooltip } from '../lib/tab-title';
+import { clampContextMenuPosition } from '../lib/context-menu-position';
 import { useI18n } from '../i18n';
 import Icon from './Icons.vue';
 import type { SplitDirection } from '../types';
@@ -63,15 +64,68 @@ watch(
 
 // ---- Context menu ----
 const ctxMenu = ref<{ x: number; y: number; tabId: string } | null>(null);
+const ctxMenuEl = ref<HTMLElement | null>(null);
 
 function onContextMenu(e: MouseEvent, tabId: string) {
   e.preventDefault();
-  ctxMenu.value = { x: e.clientX, y: e.clientY, tabId };
+  window.dispatchEvent(new CustomEvent('solomd:close-menus', { detail: { except: 'pane-tab-ctx' } }));
+  const rawX = e.clientX;
+  const rawY = e.clientY;
+  const est = clampContextMenuPosition(rawX, rawY, 210, 320, window.innerWidth, window.innerHeight);
+  ctxMenu.value = { x: est.x, y: est.y, tabId };
+  void nextTick(() => {
+    const el = ctxMenuEl.value;
+    if (!el || !ctxMenu.value) return;
+    const r = el.getBoundingClientRect();
+    const clamped = clampContextMenuPosition(rawX, rawY, r.width, r.height, window.innerWidth, window.innerHeight);
+    ctxMenu.value = { ...ctxMenu.value, x: clamped.x, y: clamped.y };
+  });
 }
 
 function closeCtxMenu() {
   ctxMenu.value = null;
 }
+
+// #863 — Semantic single-letter mnemonic access keys (`关闭 (C)`, `关闭左侧标签 (L)`,
+// `关闭右侧标签 (R)`, `关闭其他标签 (O)`, `关闭所有已保存 (S)`, `关闭所有标签 (A)`, …)
+// displayed in parentheses right next to the menu label (matching FileTree.vue #796),
+// with `e.code` (`KeyC` -> `C`) fallback so Windows Chinese IME never blocks them.
+function resolveTabCtxAccessKey(e: KeyboardEvent): string | null {
+  if (e.ctrlKey || e.metaKey || e.altKey) return null;
+  if (/^[a-zA-Z]$/.test(e.key)) return e.key.toUpperCase();
+  if (/^Key([A-Z])$/.test(e.code)) return e.code.slice(3);
+  return null;
+}
+
+function onCtxKeydown(e: KeyboardEvent) {
+  if (!ctxMenu.value || isMobile()) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeCtxMenu();
+    return;
+  }
+  const key = resolveTabCtxAccessKey(e);
+  if (!key) return;
+  const el = ctxMenuEl.value;
+  const btn = el?.querySelector<HTMLButtonElement>(
+    `button.ctx-item[data-accesskey="${key}"]:not(:disabled)`,
+  );
+  if (btn) {
+    e.preventDefault();
+    e.stopPropagation();
+    btn.click();
+  }
+}
+
+watch(ctxMenu, (v, old) => {
+  if (v && !old) {
+    window.addEventListener('keydown', onCtxKeydown, true);
+  } else if (!v && old) {
+    window.removeEventListener('keydown', onCtxKeydown, true);
+  }
+});
+onBeforeUnmount(() => window.removeEventListener('keydown', onCtxKeydown, true));
 
 function splitPane(direction: SplitDirection) {
   tiles.splitPane(props.paneId, direction);
@@ -110,6 +164,63 @@ function onTogglePin() {
   const m = ctxMenu.value;
   closeCtxMenu();
   if (m) tabs.togglePin(m.tabId);
+}
+
+// #672 — Tab Groups helpers
+const visibleStripTabs = computed(() => {
+  const collapsedIds = new Set(tabs.groups.filter((g) => g.collapsed).map((g) => g.id));
+  if (collapsedIds.size === 0) return tabs.tabs;
+  return tabs.tabs.filter((t) => !t.groupId || !collapsedIds.has(t.groupId) || t.id === props.activeTabId);
+});
+function tabGroupColor(groupId?: string): string | undefined {
+  if (!groupId) return undefined;
+  return tabs.groups.find((g) => g.id === groupId)?.color;
+}
+const ctxTabHasGroup = computed(() => {
+  const m = ctxMenu.value;
+  if (!m) return false;
+  return !!tabs.tabs.find((t) => t.id === m.tabId)?.groupId;
+});
+function onCreateGroupFromCtxTab() {
+  const m = ctxMenu.value;
+  closeCtxMenu();
+  if (!m) return;
+  const tab = tabs.tabs.find((t) => t.id === m.tabId);
+  const defaultName =
+    tab?.filePath?.replace(/\\/g, '/').split('/').slice(-2, -1)[0] ||
+    (settings.language === 'zh' ? '标签组' : 'Group');
+  const name = window.prompt(
+    settings.language === 'zh' ? '输入标签组名称：' : 'Tab group name:',
+    defaultName,
+  );
+  if (name === null) return;
+  tabs.createGroup(name || defaultName, { tabIds: [m.tabId] });
+}
+function onAssignCtxTabToGroup(groupId: string) {
+  const m = ctxMenu.value;
+  closeCtxMenu();
+  if (m) tabs.assignTabToGroup(m.tabId, groupId);
+}
+function onRemoveCtxTabFromGroup() {
+  const m = ctxMenu.value;
+  closeCtxMenu();
+  if (m) tabs.assignTabToGroup(m.tabId, undefined);
+}
+function onGroupContextMenu(groupId: string) {
+  const grp = tabs.groups.find((g) => g.id === groupId);
+  if (!grp) return;
+  const nextName = window.prompt(
+    settings.language === 'zh'
+      ? '重命名标签组（清空并确认可解散该组）：'
+      : 'Rename tab group (leave empty to ungroup):',
+    grp.name,
+  );
+  if (nextName === null) return;
+  if (!nextName.trim()) {
+    tabs.ungroup(groupId);
+  } else {
+    tabs.renameGroup(groupId, nextName);
+  }
 }
 
 function onToggleOutline() {
@@ -155,7 +266,7 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
   const idx = list.findIndex((t) => t.id === m.tabId);
   if (idx < 0) return;
   if (action === 'openInNewWindow') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     files.spawnAuxWindow(path);
     return;
@@ -172,7 +283,7 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
     return;
   }
   if (action === 'copyFilePath') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     try {
       await copyTextSafe(path);
@@ -183,7 +294,7 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
     return;
   }
   if (action === 'copyRelativePath') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     try {
       await copyTextSafe(relativeFilePath(path));
@@ -194,13 +305,13 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
     return;
   }
   if (action === 'revealInFolder') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     try { await revealInFileManager(path); } catch (e) { useToastsStore().error(`${e}`); }
     return;
   }
   if (action === 'revealInFileTree') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     if (!settings.showFileTree) settings.toggleFileTree();
     // Revealing is a view action, so the workspace is left alone when the file
@@ -243,9 +354,13 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
 // cursor shows 🚫 and tabs won't move. Pointer events bypass that interception
 // and behave identically on macOS, Windows, and Linux.
 const SPLIT_EDGE = 50; // px from a pane edge that arms drag-to-split
-const DRAG_THRESHOLD = 4; // px of movement before a press counts as a drag
+// #788 — Euclidean 8px threshold + hold/fast-drag guard so external Magic Trackpad
+// tap-to-click micro-jitter never misclassifies a tab tap as a tab drag.
+const DRAG_THRESHOLD = 8;
+const DRAG_HOLD_MS = 80;
+const DRAG_FAST_THRESHOLD = 14;
 
-let pointerStart: { x: number; y: number; tabId: string } | null = null;
+let pointerStart: { x: number; y: number; t: number; tabId: string } | null = null;
 let dragging = false;
 // Set briefly after a real drag so the trailing synthetic `click` doesn't
 // re-activate the tab the user just dropped.
@@ -254,7 +369,7 @@ let suppressClick = false;
 function onTabPointerDown(e: PointerEvent, tabId: string) {
   // Left button only — middle closes the tab, right opens the context menu.
   if (e.button !== 0) return;
-  pointerStart = { x: e.clientX, y: e.clientY, tabId };
+  pointerStart = { x: e.clientX, y: e.clientY, t: Date.now(), tabId };
   dragging = false;
   window.addEventListener('pointermove', onPointerMove);
   window.addEventListener('pointerup', onPointerUp);
@@ -284,9 +399,15 @@ function tabIdAt(x: number, y: number): string | null {
 
 function onPointerMove(e: PointerEvent) {
   if (!pointerStart) return;
+  if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+    onPointerCancel();
+    return;
+  }
   if (!dragging) {
-    const moved = Math.abs(e.clientX - pointerStart.x) + Math.abs(e.clientY - pointerStart.y);
+    const moved = Math.hypot(e.clientX - pointerStart.x, e.clientY - pointerStart.y);
+    const elapsed = Date.now() - pointerStart.t;
     if (moved < DRAG_THRESHOLD) return;
+    if (elapsed < DRAG_HOLD_MS && moved < DRAG_FAST_THRESHOLD) return;
     dragging = true;
     tiles.beginTabDrag(pointerStart.tabId);
   }
@@ -321,6 +442,14 @@ function onPointerUp(e: PointerEvent) {
   if (split) {
     tiles.splitPane(split.paneId, split.direction, start.tabId);
   } else {
+    // #672 — Dropping a tab directly onto a group chip assigns it to that group.
+    const under = document.elementFromPoint(e.clientX, e.clientY);
+    const overGroupEl = under?.closest<HTMLElement>('[data-group-id]');
+    if (overGroupEl?.dataset.groupId) {
+      tabs.assignTabToGroup(start.tabId, overGroupEl.dataset.groupId);
+      tiles.endTabDrag();
+      return;
+    }
     // Reorder: insert relative to the tab under the pointer. Right half of the
     // target inserts AFTER it, left half BEFORE — same rule as before.
     const overId = tabIdAt(e.clientX, e.clientY);
@@ -331,6 +460,11 @@ function onPointerUp(e: PointerEvent) {
         const rect = overEl?.getBoundingClientRect();
         const after = rect ? e.clientX > rect.left + rect.width / 2 : false;
         tabs.reorder(start.tabId, after ? targetIdx + 1 : targetIdx);
+        // Adopt the target tab's group if dragged onto a grouped tab.
+        const targetTab = tabs.tabs[targetIdx];
+        if (targetTab && targetTab.groupId !== undefined) {
+          tabs.assignTabToGroup(start.tabId, targetTab.groupId);
+        }
       }
     }
   }
@@ -462,15 +596,32 @@ function onMiddleUp() {
   middleDragging = false;
 }
 
-// Close context menu (and the #218 tab list) on click outside
-function onDocClick() {
+// Close context menu (and the #218 tab list) on left/right click outside (#741)
+function onDocClick(e?: MouseEvent) {
+  const target = e?.target as HTMLElement | null;
+  if (target?.closest('.ctx-menu, .tab-list-pop')) return;
   if (ctxMenu.value) closeCtxMenu();
   if (tabListPos.value) tabListPos.value = null;
 }
 
-onMounted(() => document.addEventListener('click', onDocClick));
+function onGlobalCloseMenus(e: Event) {
+  const except = (e as CustomEvent<{ except?: string }>).detail?.except;
+  if (except === 'pane-tabbar-ctx') return;
+  if (ctxMenu.value) closeCtxMenu();
+  if (tabListPos.value) tabListPos.value = null;
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('mousedown', onDocClick, true);
+  document.addEventListener('contextmenu', onDocClick, true);
+  window.addEventListener('solomd:close-menus', onGlobalCloseMenus);
+});
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick);
+  document.removeEventListener('mousedown', onDocClick, true);
+  document.removeEventListener('contextmenu', onDocClick, true);
+  window.removeEventListener('solomd:close-menus', onGlobalCloseMenus);
   // Drop any drag listeners still attached if the bar unmounts mid-drag.
   teardownPointer();
   window.removeEventListener('mousemove', onMiddleMove);
@@ -488,11 +639,28 @@ onBeforeUnmount(() => {
     :class="`pane-tabbar--${placement}`"
   >
     <div class="tabs" ref="tabsEl" @wheel.prevent="onTabsWheel">
+      <!-- #672 — Collapsible color-coded Tab Group chips -->
+      <button
+        v-for="grp in tabs.groups"
+        :key="'grp-' + grp.id"
+        type="button"
+        class="tab-group-chip"
+        :class="{ 'tab-group-chip--collapsed': grp.collapsed }"
+        :data-group-id="grp.id"
+        :style="{ '--grp-color': grp.color }"
+        :title="`${grp.name} (${tabs.tabs.filter((t) => t.groupId === grp.id).length})`"
+        @click.stop="tabs.toggleGroupCollapsed(grp.id)"
+        @contextmenu.prevent.stop="onGroupContextMenu(grp.id)"
+      >
+        <span class="tab-group-chip__dot" />
+        <span class="tab-group-chip__name">{{ grp.name }}</span>
+        <span class="tab-group-chip__count">{{ tabs.tabs.filter((t) => t.groupId === grp.id).length }}</span>
+      </button>
       <!-- The loop variable is `tab`, not `t`: `t` is the i18n function in
            this component, and `v-for="t in …"` silently shadowed it — any
            `t('key')` written inside the row would have called the tab. -->
       <div
-        v-for="tab in tabs.tabs"
+        v-for="tab in visibleStripTabs"
         :key="tab.id"
         :data-tab-id="tab.id"
         class="tab"
@@ -501,7 +669,9 @@ onBeforeUnmount(() => {
           'tab--dirty': tabs.isDirty(tab.id),
           'tab--pinned': !!tab.pinned,
           'tab--dragging': tiles.dragTabId === tab.id,
+          'tab--grouped': !!tab.groupId,
         }"
+        :style="tabGroupColor(tab.groupId) ? { borderTop: `2px solid ${tabGroupColor(tab.groupId)}` } : undefined"
         role="tab"
         :aria-selected="tab.id === activeTabId"
         @click="onTabClick(tab.id)"
@@ -611,46 +781,89 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="ctxMenu"
+        ref="ctxMenuEl"
         class="ctx-menu"
         role="menu"
         :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
         @click.stop
       >
-        <button class="ctx-item" @click="onTogglePin">
-          {{ ctxFlags?.pinned ? (settings.language === 'zh' ? '取消固定标签页' : 'Unpin Tab') : (settings.language === 'zh' ? '固定标签页' : 'Pin Tab') }}
+        <button class="ctx-item" data-accesskey="I" @click="onTogglePin">
+          <span>{{ ctxFlags?.pinned ? (settings.language === 'zh' ? '取消固定标签页' : 'Unpin Tab') : (settings.language === 'zh' ? '固定标签页' : 'Pin Tab') }}<span v-if="!isMobile()" class="ctx-acc">(<u>I</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-accesskey="G" @click="onCreateGroupFromCtxTab">
+          <span>{{ settings.language === 'zh' ? '新建标签组并加入' : 'Add to New Tab Group' }}<span v-if="!isMobile()" class="ctx-acc">(<u>G</u>)</span></span>
+        </button>
+        <button
+          v-for="grp in tabs.groups"
+          :key="'ctx-grp-' + grp.id"
+          class="ctx-item"
+          @click="onAssignCtxTabToGroup(grp.id)"
+        >
+          {{ settings.language === 'zh' ? `加入标签组：${grp.name}` : `Move to Group: ${grp.name}` }}
+        </button>
+        <button v-if="ctxTabHasGroup" class="ctx-item" data-accesskey="M" @click="onRemoveCtxTabFromGroup">
+          <span>{{ settings.language === 'zh' ? '移出标签组' : 'Remove from Group' }}<span v-if="!isMobile()" class="ctx-acc">(<u>M</u>)</span></span>
         </button>
         <div class="ctx-sep" />
-        <button class="ctx-item" @click="onTabAction('close')">{{ t('tabMenu.close') }}</button>
+        <button class="ctx-item" data-accesskey="C" @click="onTabAction('close')">
+          <span>{{ t('tabMenu.close') }}<span v-if="!isMobile()" class="ctx-acc">(<u>C</u>)</span></span>
+        </button>
         <div class="ctx-sep" />
-        <button class="ctx-item" :disabled="!ctxFlags?.hasLeft"   @click="onTabAction('closeLeft')">{{ t('tabMenu.closeLeft') }}</button>
-        <button class="ctx-item" :disabled="!ctxFlags?.hasRight"  @click="onTabAction('closeRight')">{{ t('tabMenu.closeRight') }}</button>
-        <button class="ctx-item" :disabled="!ctxFlags?.hasOthers" @click="onTabAction('closeOthers')">{{ t('tabMenu.closeOthers') }}</button>
+        <button class="ctx-item" data-accesskey="L" :disabled="!ctxFlags?.hasLeft" @click="onTabAction('closeLeft')">
+          <span>{{ t('tabMenu.closeLeft') }}<span v-if="!isMobile()" class="ctx-acc">(<u>L</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-accesskey="R" :disabled="!ctxFlags?.hasRight" @click="onTabAction('closeRight')">
+          <span>{{ t('tabMenu.closeRight') }}<span v-if="!isMobile()" class="ctx-acc">(<u>R</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-accesskey="O" :disabled="!ctxFlags?.hasOthers" @click="onTabAction('closeOthers')">
+          <span>{{ t('tabMenu.closeOthers') }}<span v-if="!isMobile()" class="ctx-acc">(<u>O</u>)</span></span>
+        </button>
         <div class="ctx-sep" />
-        <button class="ctx-item" :disabled="!ctxFlags?.hasSaved" @click="onTabAction('closeSaved')">{{ t('tabMenu.closeSaved') }}</button>
-        <button class="ctx-item" :disabled="!ctxFlags?.hasAny"   @click="onTabAction('closeAll')">{{ t('tabMenu.closeAll') }}</button>
+        <button class="ctx-item" data-accesskey="S" :disabled="!ctxFlags?.hasSaved" @click="onTabAction('closeSaved')">
+          <span>{{ t('tabMenu.closeSaved') }}<span v-if="!isMobile()" class="ctx-acc">(<u>S</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-accesskey="A" :disabled="!ctxFlags?.hasAny" @click="onTabAction('closeAll')">
+          <span>{{ t('tabMenu.closeAll') }}<span v-if="!isMobile()" class="ctx-acc">(<u>A</u>)</span></span>
+        </button>
         <template v-if="ctxFlags?.isMarkdown">
           <div class="ctx-sep" />
           <!-- The per-tab outline toggle used to be a ≡ glyph on the tab
                itself; 5.0 keeps tabs to name + close, so it lives here. -->
-          <button class="ctx-item" data-tab-outline @click="onToggleOutline">
-            {{ ctxFlags.showOutline ? t('tabMenu.hideOutline') : t('tabMenu.showOutline') }}
+          <button class="ctx-item" data-tab-outline data-accesskey="U" @click="onToggleOutline">
+            <span>{{ ctxFlags.showOutline ? t('tabMenu.hideOutline') : t('tabMenu.showOutline') }}<span v-if="!isMobile()" class="ctx-acc">(<u>U</u>)</span></span>
           </button>
         </template>
         <div class="ctx-sep" />
-        <button class="ctx-item" data-tab-copy-name @click="onTabAction('copyFileName')">{{ t('tabMenu.copyFileName') }}</button>
-        <button class="ctx-item" data-tab-copy-path :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('copyFilePath')">{{ t('tabMenu.copyFilePath') }}</button>
-        <button class="ctx-item" data-tab-copy-rel-path :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('copyRelativePath')">
-          {{ settings.language === 'zh' ? '复制相对路径' : 'Copy Relative Path' }}
+        <button class="ctx-item" data-tab-copy-name data-accesskey="N" @click="onTabAction('copyFileName')">
+          <span>{{ t('tabMenu.copyFileName') }}<span v-if="!isMobile()" class="ctx-acc">(<u>N</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-tab-copy-path data-accesskey="P" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('copyFilePath')">
+          <span>{{ t('tabMenu.copyFilePath') }}<span v-if="!isMobile()" class="ctx-acc">(<u>P</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-tab-copy-rel-path data-accesskey="E" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('copyRelativePath')">
+          <span>{{ settings.language === 'zh' ? '复制相对路径' : 'Copy Relative Path' }}<span v-if="!isMobile()" class="ctx-acc">(<u>E</u>)</span></span>
         </button>
         <div class="ctx-sep" />
-        <button class="ctx-item" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('openInNewWindow')">{{ t('tabMenu.openInNewWindow') }}</button>
-        <button class="ctx-item" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('revealInFolder')">{{ t(revealLabelKey('tabMenu.revealInFolder')) }}</button>
-        <button class="ctx-item" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('revealInFileTree')">{{ t('tabMenu.revealInFileTree') }}</button>
+        <button class="ctx-item" data-accesskey="W" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('openInNewWindow')">
+          <span>{{ t('tabMenu.openInNewWindow') }}<span v-if="!isMobile()" class="ctx-acc">(<u>W</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-accesskey="F" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('revealInFolder')">
+          <span>{{ t(revealLabelKey('tabMenu.revealInFolder')) }}<span v-if="!isMobile()" class="ctx-acc">(<u>F</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-accesskey="T" :disabled="!ctxFlags?.hasFilePath" @click="onTabAction('revealInFileTree')">
+          <span>{{ t('tabMenu.revealInFileTree') }}<span v-if="!isMobile()" class="ctx-acc">(<u>T</u>)</span></span>
+        </button>
         <div class="ctx-sep" />
-        <button class="ctx-item" @click="splitPane('horizontal')">{{ t('cmd.tile.splitRight') }}</button>
-        <button class="ctx-item" @click="splitPane('vertical')">{{ t('cmd.tile.splitDown') }}</button>
+        <button class="ctx-item" data-accesskey="H" @click="splitPane('horizontal')">
+          <span>{{ t('cmd.tile.splitRight') }}<span v-if="!isMobile()" class="ctx-acc">(<u>H</u>)</span></span>
+        </button>
+        <button class="ctx-item" data-accesskey="D" @click="splitPane('vertical')">
+          <span>{{ t('cmd.tile.splitDown') }}<span v-if="!isMobile()" class="ctx-acc">(<u>D</u>)</span></span>
+        </button>
         <div class="ctx-sep" v-if="tiles.allLeaves.length > 1" />
-        <button class="ctx-item" v-if="tiles.allLeaves.length > 1" @click="closePane">{{ t('cmd.tile.closePane') }}</button>
+        <button class="ctx-item" data-accesskey="X" v-if="tiles.allLeaves.length > 1" @click="closePane">
+          <span>{{ t('cmd.tile.closePane') }}<span v-if="!isMobile()" class="ctx-acc">(<u>X</u>)</span></span>
+        </button>
       </div>
     </Teleport>
   </div>
@@ -734,10 +947,10 @@ onBeforeUnmount(() => {
 }
 .tab--active {
   position: relative;
-  background: var(--fill-1);
+  background: transparent;
   color: var(--text);
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--hairline);
+  box-shadow: none;
 }
 .tab--active::after {
   content: '';
@@ -750,7 +963,7 @@ onBeforeUnmount(() => {
   background: var(--accent);
 }
 .tab--active:hover {
-  background: var(--fill-2);
+  background: var(--fill-1);
   color: var(--text);
 }
 .tab--dragging {
@@ -905,6 +1118,16 @@ onBeforeUnmount(() => {
   border-radius: var(--r-sm);
   cursor: default;
 }
+.ctx-acc {
+  margin-left: 4px;
+  font-size: 12px;
+  color: var(--text-3);
+  font-weight: 400;
+}
+.ctx-acc u {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .ctx-item:hover:not(:disabled) {
   background: var(--fill-1);
 }
@@ -943,5 +1166,35 @@ onBeforeUnmount(() => {
   border-radius: var(--r-full);
   background: var(--text-3);
   flex: 0 0 auto;
+}
+.tab-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  margin: auto 4px auto 2px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--grp-color, var(--accent)) 45%, transparent);
+  background: color-mix(in srgb, var(--grp-color, var(--accent)) 14%, transparent);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.tab-group-chip--collapsed {
+  opacity: 0.78;
+}
+.tab-group-chip__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--grp-color, var(--accent));
+}
+.tab-group-chip__count {
+  font-size: 10.5px;
+  opacity: 0.75;
 }
 </style>

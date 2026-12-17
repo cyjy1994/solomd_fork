@@ -2,6 +2,10 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import Editor from './Editor.vue';
 import Preview from './Preview.vue';
+import HtmlPreview from './HtmlPreview.vue';
+import ExcalidrawFileView from './ExcalidrawFileView.vue';
+import { isHtmlTab, shouldShowHtmlEditor, shouldShowHtmlPreview } from '../lib/html-preview';
+import { isExcalidrawTab } from '../lib/excalidraw';
 import { useSettingsStore, clampSplitRatio, SPLIT_RATIO_MIN, SPLIT_RATIO_MAX } from '../stores/settings';
 import { useI18n } from '../i18n';
 import { useTilesStore } from '../stores/tiles';
@@ -9,6 +13,8 @@ import { useTabsStore } from '../stores/tabs';
 import type { Tab } from '../types';
 import { isWindowsEditorRuntime, shouldUsePlainWindowsEditor } from '../lib/platform';
 import { createLaunchCursorRestore } from '../lib/launch-cursor-restore';
+import { extractOutline, slugify } from '../lib/markdown';
+import { findBlockIdLine } from '../lib/obsidian-wikilinks';
 import {
   previewScrollMemory,
   tabCaretMemory,
@@ -35,17 +41,27 @@ const { t } = useI18n();
 const editorRef = ref<InstanceType<typeof Editor> | null>(null);
 const previewRef = ref<InstanceType<typeof Preview> | null>(null);
 
-const showEditor = computed(
-  () => props.tab?.language !== 'markdown' || settings.viewMode !== 'preview'
-);
-// `liveEdit` mode is editor-only: the inline-rendered markdown IS the
-// preview, so we don't show the separate Preview pane next to it.
-const showPreview = computed(
-  () =>
+const isHtml = computed(() => isHtmlTab(props.tab));
+const isExcalidraw = computed(() => isExcalidrawTab(props.tab));
+
+const showEditor = computed(() => {
+  if (isHtml.value) return shouldShowHtmlEditor(settings.viewMode);
+  if (isExcalidraw.value) return settings.viewMode === 'edit' || settings.viewMode === 'split';
+  return props.tab?.language !== 'markdown' || settings.viewMode !== 'preview';
+});
+// `liveEdit` mode is editor-only for Markdown: the inline-rendered markdown IS
+// the preview, so we don't show the separate Preview pane next to it.
+// #785 — Standalone `.html`/`.htm` files show a live sandboxed rendered preview
+// in `liveEdit`, `split`, `preview`, and `reading` modes (source-only in `edit`).
+const showPreview = computed(() => {
+  if (isHtml.value) return shouldShowHtmlPreview(settings.viewMode);
+  if (isExcalidraw.value) return settings.viewMode !== 'edit';
+  return (
     props.tab?.language === 'markdown' &&
     settings.viewMode !== 'edit' &&
     settings.viewMode !== 'liveEdit'
-);
+  );
+});
 
 // Split view with live sync off: the preview renders what's on disk, so it
 // only moves when the file is saved (manually or by autosave). A tab that
@@ -144,7 +160,7 @@ function clearSplitHover() {
 }
 
 function onEditorPointerMove(e: PointerEvent) {
-  if (!isSplit.value) return;
+  if (!isSplit.value || isHtml.value) return;
   const ed = editorRef.value as unknown as {
     lineAtCoords?: (x: number, y: number) => number | null;
     lineBandRect?: (fromLine: number, toLine?: number) => { top: number; height: number } | null;
@@ -170,7 +186,7 @@ function onEditorPointerMove(e: PointerEvent) {
 }
 
 function onPreviewPointerMove(e: PointerEvent) {
-  if (!isSplit.value) return;
+  if (!isSplit.value || isHtml.value) return;
   const target = (e.target as HTMLElement | null)?.closest?.('[data-source-line]') as HTMLElement | null;
   if (!target) {
     clearSplitHover();
@@ -350,7 +366,7 @@ function bindScrollSync() {
   let activePane: 'editor' | 'preview' | null = null;
   let activeTimer: ReturnType<typeof setTimeout> | null = null;
   let pointerHeldIn: 'editor' | 'preview' | null = null;
-  const markActive = (which: 'editor' | 'preview', ms = 250) => {
+  const markActive = (which: 'editor' | 'preview', ms = 450) => {
     activePane = which;
     if (activeTimer) clearTimeout(activeTimer);
     activeTimer = setTimeout(() => {
@@ -365,15 +381,15 @@ function bindScrollSync() {
       });
     });
   };
-  const intentEvents = ['wheel', 'pointerdown', 'touchstart', 'keydown'] as const;
+  const intentEvents = ['wheel', 'pointerdown', 'mousedown', 'touchstart', 'keydown'] as const;
   const editorIntent = (e: Event) => {
-    if (e.type === 'pointerdown' && (e as PointerEvent).button === 0) {
+    if ((e.type === 'pointerdown' || e.type === 'mousedown') && (e as MouseEvent).button === 0) {
       pointerHeldIn = 'editor';
     }
     markActive('editor');
   };
   const previewIntent = (e: Event) => {
-    if (e.type === 'pointerdown' && (e as PointerEvent).button === 0) {
+    if ((e.type === 'pointerdown' || e.type === 'mousedown') && (e as MouseEvent).button === 0) {
       pointerHeldIn = 'preview';
     }
     markActive('preview');
@@ -386,10 +402,11 @@ function bindScrollSync() {
     }
   };
   for (const ev of intentEvents) {
-    editor.addEventListener(ev, editorIntent, { passive: true });
-    preview.addEventListener(ev, previewIntent, { passive: true });
+    editor.addEventListener(ev, editorIntent, { passive: true, capture: true });
+    preview.addEventListener(ev, previewIntent, { passive: true, capture: true });
   }
   window.addEventListener('pointerup', clearPointerHeld, { passive: true });
+  window.addEventListener('mouseup', clearPointerHeld, { passive: true });
   window.addEventListener('pointercancel', clearPointerHeld, { passive: true });
   window.addEventListener('blur', clearPointerHeld, { passive: true });
 
@@ -511,14 +528,15 @@ function bindScrollSync() {
   }
   syncEditorScroll = () => {
     editor.removeEventListener('scroll', onEditorScroll);
-    for (const ev of intentEvents) editor.removeEventListener(ev, editorIntent);
+    for (const ev of intentEvents) editor.removeEventListener(ev, editorIntent, true);
     window.removeEventListener('pointerup', clearPointerHeld);
+    window.removeEventListener('mouseup', clearPointerHeld);
     window.removeEventListener('pointercancel', clearPointerHeld);
     window.removeEventListener('blur', clearPointerHeld);
   };
   syncPreviewScroll = () => {
     preview.removeEventListener('scroll', onPreviewScroll);
-    for (const ev of intentEvents) preview.removeEventListener(ev, previewIntent);
+    for (const ev of intentEvents) preview.removeEventListener(ev, previewIntent, true);
     if (activeTimer) clearTimeout(activeTimer);
     markScrollDriver = null;
   };
@@ -538,9 +556,27 @@ function getCurrentViewportAnchor(paneEl: Element, fromMode: string): ViewportLi
     if (preview) {
       const list = getPreviewElementsByLine(preview);
       const wrapTop = preview.getBoundingClientRect().top;
-      for (const { line, el } of list) {
+      const viewH = preview.clientHeight || 600;
+      for (let i = 0; i < list.length; i++) {
+        const { line, el } = list[i];
         const r = el.getBoundingClientRect();
-        if (r.bottom >= wrapTop + 4) {
+        if (r.bottom >= wrapTop + 8) {
+          // #864 — When a tall block (image / HTML card) is mostly scrolled off
+          // the top and the very next tagged block sits cleanly inside the upper
+          // reading zone, anchor on that visible block instead of snapping back
+          // to the top of the partially scrolled-past tall block.
+          if (r.top < wrapTop - 24 && i + 1 < list.length) {
+            const next = list[i + 1];
+            const nr = next.el.getBoundingClientRect();
+            if (nr.top >= wrapTop && nr.top <= wrapTop + viewH * 0.38) {
+              return { line: next.line, offsetTop: Math.max(0, Math.round(nr.top - wrapTop)) };
+            }
+            if (next.line > line && r.height > 24) {
+              const frac = Math.max(0, Math.min(0.95, (wrapTop + 12 - r.top) / r.height));
+              const interpLine = Math.min(next.line - 1, Math.round(line + frac * (next.line - line)));
+              return { line: Math.max(line, interpLine), offsetTop: 12 };
+            }
+          }
           return { line, offsetTop: Math.max(0, Math.round(r.top - wrapTop)) };
         }
       }
@@ -669,17 +705,34 @@ watch(() => props.tab?.id, async () => {
   bindScrollSync();
 });
 
+let mountRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+let mountSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
 onMounted(() => {
-  setTimeout(() => {
-    const savedLine = props.tab?.id ? tabTopLineMemory.get(props.tab.id) : undefined;
+  mountRestoreTimer = setTimeout(() => {
+    mountRestoreTimer = null;
+    const tabId = props.tab?.id;
+    if (!tabId) return;
+    const isEditorMode =
+      settings.viewMode === 'edit' ||
+      settings.viewMode === 'liveEdit' ||
+      settings.viewMode === 'split';
+    // Editor.vue owns exact caret + pixel-anchor scroll restoration whenever
+    // tabCaretMemory has a snapshot; do not clobber it 110ms after mount.
+    if (isEditorMode && tabCaretMemory.has(tabId)) return;
+    const savedLine = tabTopLineMemory.get(tabId);
     if (savedLine && savedLine > 1) {
       const paneEl = document.querySelector(`[data-pane-id="${props.paneId}"]`);
       if (paneEl) restoreToLine(paneEl, settings.viewMode, savedLine);
     }
   }, 110);
-  setTimeout(bindScrollSync, 300);
+  mountSyncTimer = setTimeout(() => {
+    mountSyncTimer = null;
+    bindScrollSync();
+  }, 300);
   launchCursorRestore.schedule();
   window.addEventListener('solomd:outline-goto', onOutlineGotoEvent);
+  window.addEventListener('solomd:anchor-goto', onAnchorGotoEvent);
   window.addEventListener('solomd:insert-markdown', onInsertMarkdownEvent);
   window.addEventListener('solomd:insert-image-path', onInsertImagePathEvent);
   window.addEventListener('solomd:insert-image-url', onInsertImageUrlEvent);
@@ -692,6 +745,14 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (mountRestoreTimer) {
+    clearTimeout(mountRestoreTimer);
+    mountRestoreTimer = null;
+  }
+  if (mountSyncTimer) {
+    clearTimeout(mountSyncTimer);
+    mountSyncTimer = null;
+  }
   launchCursorRestore.cancel();
   syncEditorScroll?.();
   syncPreviewScroll?.();
@@ -699,6 +760,7 @@ onBeforeUnmount(() => {
   resizeObserver = null;
   document.body.classList.remove('split-divider--dragging');
   window.removeEventListener('solomd:outline-goto', onOutlineGotoEvent);
+  window.removeEventListener('solomd:anchor-goto', onAnchorGotoEvent);
   window.removeEventListener('solomd:insert-markdown', onInsertMarkdownEvent);
   window.removeEventListener('solomd:insert-image-path', onInsertImagePathEvent);
   window.removeEventListener('solomd:insert-image-url', onInsertImageUrlEvent);
@@ -727,11 +789,109 @@ function onOutlineGotoEvent(e: Event) {
   gotoLine(line, typeof query === 'string' ? query : undefined);
 }
 
+/** #667 — Resolve `#anchor` intra-document heading/footnote links across
+ *  Live Edit, Source, Split, and Preview modes. */
+function pulseHighlightElement(el: Element | null) {
+  if (!(el instanceof HTMLElement)) return;
+  el.classList.remove('md-jump-highlight');
+  void el.offsetWidth;
+  el.classList.add('md-jump-highlight');
+  window.setTimeout(() => {
+    el.classList.remove('md-jump-highlight');
+  }, 1800);
+}
+
+function onAnchorGotoEvent(e: Event) {
+  const detail = (e as CustomEvent).detail ?? {};
+  const targetPaneId = typeof detail.paneId === 'string' && detail.paneId ? detail.paneId : null;
+  if (targetPaneId ? targetPaneId !== props.paneId : !isFocused.value) return;
+  if (!props.tab) return;
+  const raw = String(detail.anchor ?? '').trim();
+  if (!raw) return;
+  const shouldHighlight = Boolean(detail.highlight);
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    /* keep raw */
+  }
+  const targetSlug = slugify(decoded);
+  const targetLower = decoded.trim().toLowerCase();
+  const root = contentEl.value;
+
+  // #825 — Obsidian block reference (`^blockid`): jump to the line carrying `^blockid`
+  // and highlight the target block in Preview / Live Edit.
+  if (decoded.startsWith('^') && decoded.length > 1) {
+    const blockId = decoded.slice(1).trim();
+    const blockLine = findBlockIdLine(props.tab.content || '', blockId);
+    if (blockLine) {
+      gotoLine(blockLine);
+      if (root) {
+        const marker =
+          root.querySelector(`[data-block-id="${CSS.escape(blockId)}"]`) ??
+          root.querySelector(`[id="block-${CSS.escape(blockId)}"]`);
+        const blockEl =
+          marker?.closest('p, li, blockquote, h1, h2, h3, h4, h5, h6, tr, div[data-source-line]') ??
+          marker ??
+          root.querySelector(`[data-source-line="${blockLine}"]`);
+        if (blockEl) {
+          blockEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          pulseHighlightElement(blockEl);
+        }
+      }
+      return;
+    }
+  }
+
+  // 1. Try matching a heading in the current Markdown document via extractOutline.
+  const headings = extractOutline(props.tab.content || '');
+  const matched =
+    headings.find((h) => h.slug === raw || h.slug === decoded || h.slug === targetSlug) ??
+    headings.find((h) => h.text.trim().toLowerCase() === targetLower);
+  if (matched) {
+    gotoLine(matched.line);
+    if (shouldHighlight && root) {
+      const headingEl =
+        root.querySelector(`[id="${CSS.escape(matched.slug)}"]`) ??
+        root.querySelector(`[data-source-line="${matched.line}"]`);
+      pulseHighlightElement(headingEl);
+    }
+    return;
+  }
+
+  // 2. Fallback for footnotes (`#fn1`) or custom `<a id="...">` in Preview DOM.
+  if (root) {
+    for (const cand of [raw, decoded, targetSlug]) {
+      if (!cand) continue;
+      const el = root.querySelector(`[id="${CSS.escape(cand)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (shouldHighlight) pulseHighlightElement(el);
+        return;
+      }
+    }
+  }
+}
+
 function onInsertMarkdownEvent(e: Event) {
-  const { snippet, paneId } = (e as CustomEvent).detail;
-  if (paneId !== props.paneId) return;
-  const ed = editorRef.value as unknown as { insertMarkdown?: (s: string) => void } | null;
-  ed?.insertMarkdown?.(snippet);
+  const detail = (e as CustomEvent).detail ?? {};
+  const { snippet, paneId, mode, replaceFrom, replaceTo } = detail;
+  if (paneId && paneId !== props.paneId) return;
+  if (!paneId && !isFocused.value) return;
+  const ed = editorRef.value as unknown as {
+    insertMarkdown?: (s: string) => void;
+    applyAiEdit?: (p: {
+      snippet: string;
+      mode?: 'insert' | 'replace-selection' | 'replace-range' | 'replace-all' | 'append';
+      replaceFrom?: number;
+      replaceTo?: number;
+    }) => void;
+  } | null;
+  if (mode && mode !== 'insert' && ed?.applyAiEdit) {
+    ed.applyAiEdit({ snippet, mode, replaceFrom, replaceTo });
+  } else {
+    ed?.insertMarkdown?.(snippet);
+  }
 }
 
 function onInsertImagePathEvent(e: Event) {
@@ -756,12 +916,20 @@ function onUploadLocalImagesEvent(e: Event) {
 }
 
 function onEditorFindEvent(e: Event) {
-  const { paneId } = (e as CustomEvent).detail || {};
+  const detail = (e as CustomEvent).detail || {};
+  const { paneId, step } = detail;
   // No paneId → the focused pane handles it.
   if (paneId && paneId !== props.paneId) return;
   if (!paneId && !isFocused.value) return;
-  const ed = editorRef.value as unknown as { openFind?: (replace?: boolean) => void } | null;
-  ed?.openFind?.(!!(e as CustomEvent).detail?.replace);
+  const ed = editorRef.value as unknown as {
+    openFind?: (replace?: boolean) => void;
+    stepFind?: (dir: 1 | -1) => void;
+  } | null;
+  if (step === 1 || step === -1) {
+    ed?.stepFind?.(step);
+    return;
+  }
+  ed?.openFind?.(!!detail.replace);
 }
 
 /** Formula editor — same focused-pane routing as find. */
@@ -795,9 +963,17 @@ function onFoldEvent(e: Event) {
 
 function onPreviewSearchEvent(e: Event) {
   if (settings.viewMode === 'reading') return;
-  const { paneId } = (e as CustomEvent).detail;
+  const { paneId, step } = (e as CustomEvent).detail || {};
   if (paneId !== props.paneId) return;
-  (previewRef.value as unknown as { openSearch?: () => void } | null)?.openSearch?.();
+  const pv = previewRef.value as unknown as {
+    openSearch?: () => void;
+    stepSearch?: (dir: 1 | -1) => void;
+  } | null;
+  if (step === 1 || step === -1) {
+    pv?.stepSearch?.(step);
+    return;
+  }
+  pv?.openSearch?.();
 }
 </script>
 
@@ -864,7 +1040,18 @@ function onPreviewSearchEvent(e: Event) {
       @pointermove="onPreviewPointerMove"
       @pointerleave="clearSplitHover"
     >
+      <HtmlPreview
+        v-if="isHtml"
+        :source="previewSource"
+        :file-name="tab.fileName"
+        :file-path="tab.filePath"
+      />
+      <ExcalidrawFileView
+        v-else-if="isExcalidraw"
+        :tab="tab"
+      />
       <Preview
+        v-else
         ref="previewRef"
         :source="previewSource"
         :file-path="tab.filePath"

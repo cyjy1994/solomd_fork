@@ -7,6 +7,7 @@ import { useFiles } from '../composables/useFiles';
 import { useI18n } from '../i18n';
 import { revealLabelKey } from '../lib/platform';
 import { displayTabTitle, displayTabTooltip } from '../lib/tab-title';
+import { clampContextMenuPosition } from '../lib/context-menu-position';
 
 const tabs = useTabsStore();
 const settings = useSettingsStore();
@@ -22,10 +23,21 @@ function isDirty(id: string) {
 // --- Right-click context menu ---------------------------------------------
 interface MenuState { tabId: string; x: number; y: number }
 const menu = ref<MenuState | null>(null);
+const menuEl = ref<HTMLElement | null>(null);
 
 function openMenu(e: MouseEvent, tabId: string) {
   e.preventDefault();
-  menu.value = { tabId, x: e.clientX, y: e.clientY };
+  const rawX = e.clientX;
+  const rawY = e.clientY;
+  const est = clampContextMenuPosition(rawX, rawY, 200, 280, window.innerWidth, window.innerHeight);
+  menu.value = { tabId, x: est.x, y: est.y };
+  void nextTick(() => {
+    const el = menuEl.value;
+    if (!el || !menu.value) return;
+    const r = el.getBoundingClientRect();
+    const clamped = clampContextMenuPosition(rawX, rawY, r.width, r.height, window.innerWidth, window.innerHeight);
+    menu.value = { ...menu.value, x: clamped.x, y: clamped.y };
+  });
 }
 function closeMenu() {
   menu.value = null;
@@ -75,13 +87,13 @@ async function onMenu(action: 'close' | 'closeLeft' | 'closeRight' | 'closeOther
   const idx = list.findIndex((t) => t.id === m.tabId);
   if (idx < 0) return;
   if (action === 'openInNewWindow') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     files.spawnAuxWindow(path);
     return;
   }
   if (action === 'revealInFolder') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     try { await revealItemInDir(path); } catch (e) { console.warn('reveal failed', e); }
     return;
@@ -163,6 +175,7 @@ function onTabsWheel(e: WheelEvent) {
     <!-- Context menu portal -->
     <ul
       v-if="menu"
+      ref="menuEl"
       class="tab-menu"
       :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
       @click.stop

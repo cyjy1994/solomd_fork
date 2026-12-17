@@ -1,5 +1,6 @@
 // Self-test for SoloMD pure libs (run with: npx tsx test-self.mjs)
-import { simplifiedToTraditional, traditionalToSimplified, pinyin, cjkWordCount } from './src/lib/chinese.ts';
+import { cjkWordCount } from './src/lib/chinese.ts';
+import { simplifiedToTraditional, traditionalToSimplified, pinyin } from './src/lib/chinese-convert.ts';
 import { extractOutline, renderMarkdown } from './src/lib/markdown.ts';
 import { rewriteImageUrls, svgTextToDataUrl } from './src/lib/image-resolve.ts';
 import { cleanAIArtifacts, stripMarkdownToPlain } from './src/lib/clean-ai.ts';
@@ -47,7 +48,7 @@ const pngHtml = rewriteImageUrls(
   null,
   '/vault/specs/l2/section.md',
 );
-ok('non-svg image does not get svg fallback metadata', !pngHtml.includes('data-solomd-local-src'));
+ok('non-svg local image also keeps resolved path for IPC fallback (#814)', pngHtml.includes('data-solomd-local-src="/vault/specs/l2/pic.png"'));
 ok('svg data URL encodes XML', svgTextToDataUrl('<svg><text>中 & A</text></svg>').startsWith('data:image/svg+xml;charset=utf-8,%3Csvg%3E'));
 
 const fmHtml = renderMarkdown('---\ntitle: Test\nauthor: Alex\n---\n\n# body');

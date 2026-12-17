@@ -63,6 +63,81 @@ export interface PrintOverlayOptions {
   codeBlockWrap?: boolean;
 }
 
+export interface PrintIdElementLike {
+  id: string;
+  closest?(selector: string): unknown;
+}
+
+export interface PrintLinkElementLike {
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  closest?(selector: string): unknown;
+}
+
+export interface PrintAnchorRoot {
+  querySelectorAll(selector: '[id]'): Iterable<PrintIdElementLike> | ArrayLike<PrintIdElementLike>;
+  querySelectorAll(selector: 'a[href]'): Iterable<PrintLinkElementLike> | ArrayLike<PrintLinkElementLike>;
+}
+
+function normalizeAnchorLookupKey(s: string): string {
+  return s.toLowerCase().trim().replace(/[\s\u3000]+/g, '-');
+}
+
+/**
+ * #852 — Scope every HTML anchor `id` and matching internal `<a href="#…">`
+ * inside `.solomd-print-content` to unique ASCII IDs (`solomd-print-anchor-N`).
+ *
+ * Without this, `#app` (hidden via `@media print { display: none }`, sitting
+ * *before* `#solomd-print-overlay` in `document.body`) still holds the live
+ * editor / preview DOM with the exact same heading `id`s (e.g. `id="项目一"`).
+ * During `PrintToPdf`, Chromium/WebView2 (`Skia/PDF`) and WebKit resolve
+ * `<a href="#...">` via `document.getElementById(id)`, hit the `display: none`
+ * node inside `#app` (`LayoutObject == null`), and omit the destination from
+ * the PDF `/Dests` dictionary — leaving `[TOC]` and `#anchor` links unclickable.
+ */
+export function isolatePrintOverlayAnchors(root: PrintAnchorRoot): void {
+  const idMap = new Map<string, string>();
+  const normalizedMap = new Map<string, string>();
+  let seq = 0;
+
+  for (const el of Array.from(root.querySelectorAll('[id]'))) {
+    if (el.closest?.('svg')) continue;
+    const origId = (el.id || '').trim();
+    if (!origId) continue;
+    const scopedId = `solomd-print-anchor-${++seq}`;
+    el.id = scopedId;
+    if (!idMap.has(origId)) {
+      idMap.set(origId, scopedId);
+    }
+    const norm = normalizeAnchorLookupKey(origId);
+    if (norm && !normalizedMap.has(norm)) {
+      normalizedMap.set(norm, scopedId);
+    }
+  }
+
+  if (seq === 0) return;
+
+  for (const link of Array.from(root.querySelectorAll('a[href]'))) {
+    if (link.closest?.('svg')) continue;
+    const rawHref = (link.getAttribute('href') || '').trim();
+    if (!rawHref.startsWith('#') || rawHref.length <= 1) continue;
+    const rawFrag = rawHref.slice(1);
+    let decodedFrag = rawFrag;
+    try {
+      decodedFrag = decodeURIComponent(rawFrag);
+    } catch {
+      // Keep rawFrag if malformed percent-encoding.
+    }
+    const mapped =
+      idMap.get(decodedFrag) ??
+      idMap.get(rawFrag) ??
+      normalizedMap.get(normalizeAnchorLookupKey(decodedFrag));
+    if (mapped) {
+      link.setAttribute('href', `#${mapped}`);
+    }
+  }
+}
+
 export function mountPrintOverlay(
   bodyHtml: string,
   printTheme: PrintTheme,
@@ -90,21 +165,34 @@ export function mountPrintOverlay(
   if (printTheme !== 'follow') overlay.classList.add(`print-theme-${printTheme}`);
   document.body.classList.add('solomd-printing');
   document.body.classList.toggle('solomd-printing--dark', printTheme === 'dark');
+  document.body.classList.toggle('solomd-printing--light', printTheme === 'light');
   // The shell is `height: 100%; overflow: hidden` all the way up (html, body,
   // #app) so the app never scrolls as a page. Paper is the one place that has
   // to: printed under those rules the document is one page tall and
   // everything past it is clipped — "只能打印 1 页" (#337). The @media print
   // rules in main.css release them while this class is on <html>.
+  // #790 — Mirror light/dark print classes on <html> so Chromium/WebView2 paints
+  // the @page margin box canvas with `color-scheme: light` and a white background
+  // even when the app itself is currently in a dark theme.
   document.documentElement.classList.add('solomd-printing');
+  document.documentElement.classList.toggle('solomd-printing--dark', printTheme === 'dark');
+  document.documentElement.classList.toggle('solomd-printing--light', printTheme === 'light');
 
   const activeCustomCss = buildExportCustomCss(
     customCss !== undefined ? customCss : getActiveCustomCss(),
     '#solomd-print-overlay, .solomd-print-content',
   );
+  const pageCanvasCss =
+    printTheme === 'light'
+      ? `@media print { @page { background: #ffffff; } html.solomd-printing, body.solomd-printing { color-scheme: light !important; background: #ffffff !important; background-color: #ffffff !important; } }`
+      : printTheme === 'dark'
+        ? `@media print { @page { background: #1f1e1b; } html.solomd-printing, body.solomd-printing { color-scheme: dark !important; background: #1f1e1b !important; background-color: #1f1e1b !important; } }`
+        : '';
   const combinedCss = [
     opts?.codeBlockLineNumbers || opts?.codeBlockWrap ? PRINT_CODE_NUMBER_CSS : '',
     styleCss,
     activeCustomCss,
+    pageCanvasCss,
   ]
     .filter(Boolean)
     .join('\n');
@@ -118,12 +206,14 @@ export function mountPrintOverlay(
   }
 
   const mounted = overlay;
+  const content = mounted.querySelector<HTMLElement>('.solomd-print-content')!;
+  isolatePrintOverlayAnchors(content);
   return {
     overlay: mounted,
-    content: mounted.querySelector<HTMLElement>('.solomd-print-content')!,
+    content,
     cleanup() {
-      document.body.classList.remove('solomd-printing', 'solomd-printing--dark');
-      document.documentElement.classList.remove('solomd-printing');
+      document.body.classList.remove('solomd-printing', 'solomd-printing--dark', 'solomd-printing--light');
+      document.documentElement.classList.remove('solomd-printing', 'solomd-printing--dark', 'solomd-printing--light');
       mounted.remove();
       styleEl?.remove();
     },

@@ -29,8 +29,10 @@ import { computed, ref } from 'vue';
 import Icon from './Icons.vue';
 import { useI18n } from '../i18n';
 import { useTilesStore } from '../stores/tiles';
+import { useTabsStore } from '../stores/tabs';
 import { useSettingsStore } from '../stores/settings';
 import { themeFamily } from '../lib/themes';
+import { findExcalidrawFences, newExcalidrawId } from '../lib/excalidraw';
 import {
   INSERT_TABLE_DEFAULT_COLS,
   INSERT_TABLE_DEFAULT_ROWS,
@@ -47,6 +49,7 @@ import { HIGHLIGHT_COLOR_SWATCHES, type FormatKind } from '../lib/md-format';
 
 const { t } = useI18n();
 const tiles = useTilesStore();
+const tabs = useTabsStore();
 const settings = useSettingsStore();
 
 function format(kind: FormatKind, color?: string) {
@@ -77,6 +80,7 @@ const hover = ref<GridSize | null>(null);
 /** Only a press that started on a cell may insert, so releasing a drag that
  *  began somewhere else — or a plain click elsewhere — cannot drop a table. */
 const armed = ref(false);
+const justInserted = ref(false);
 const size = computed(() => hover.value ?? { cols: 1, rows: 1 });
 
 const cellSize = (index: number): GridSize =>
@@ -94,10 +98,11 @@ function endPick() {
   armed.value = false;
   insertTable();
 }
-/** Leaving the grid ends a drag that is still held; the highlighted size
- *  stays as the readout, the way the last hovered cell does in Word. */
+/** Leaving the panel ends a drag that is still held and resets hover/justInserted. */
 function leaveGrid() {
   armed.value = false;
+  hover.value = null;
+  justInserted.value = false;
 }
 function insertTable() {
   const { cols, rows } = size.value;
@@ -107,6 +112,7 @@ function insertTable() {
     }),
   );
   hover.value = null;
+  justInserted.value = true;
 }
 
 interface MermaidTemplate {
@@ -184,13 +190,37 @@ const MERMAID_TEMPLATES: MermaidTemplate[] = [
 ];
 
 function insertMermaidTemplate(tpl: MermaidTemplate) {
-  const fence = tpl.fence || 'mermaid';
+  let fence = tpl.fence || 'mermaid';
+  let excalidrawBoardId = '';
+  if (tpl.id === 'excalidraw') {
+    excalidrawBoardId = newExcalidrawId();
+    fence = `excalidraw id="${excalidrawBoardId}"`;
+  }
   const snippet = `\n\`\`\`${fence}\n${tpl.code}\n\`\`\`\n`;
   window.dispatchEvent(
     new CustomEvent('solomd:insert-markdown', {
       detail: { snippet, paneId: tiles.focusedPaneId },
     }),
   );
+  if (excalidrawBoardId) {
+    requestAnimationFrame(() => {
+      const tab = tabs.activeTab;
+      if (!tab) return;
+      const fences = findExcalidrawFences(tab.content || '');
+      const inserted = fences.find((f) => f.boardId === excalidrawBoardId);
+      if (!inserted) return;
+      window.dispatchEvent(
+        new CustomEvent('solomd:excalidraw-open', {
+          detail: {
+            tabId: tab.id,
+            fenceIndex: inserted.index,
+            boardId: inserted.boardId,
+            sceneJson: inserted.body,
+          },
+        }),
+      );
+    });
+  }
 }
 </script>
 
@@ -364,19 +394,20 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
     >
       <Icon name="paperclip" />
     </button>
-    <div class="fbar__pop">
+    <div class="fbar__pop" :class="{ 'fbar__pop--closed': justInserted }" @mouseleave="leaveGrid">
       <button
         class="fbar__btn"
         :title="t('formatBar.tableTip')"
         :aria-label="t('formatBar.tableTip')"
         aria-haspopup="true"
+        @mouseenter="justInserted = false"
         @click="command('insert.table')"
       >
         <Icon name="table" />
       </button>
-      <div class="fbar__panel">
+      <div class="fbar__panel" @mouseleave="leaveGrid" @mouseup.prevent="endPick">
         <div class="fbar__panel-box">
-          <div class="fbar__grid" @mouseleave="leaveGrid" @mouseup.prevent="endPick">
+          <div class="fbar__grid" @mouseup.prevent="endPick">
             <button
               v-for="cell in cells"
               :key="cell"
@@ -517,8 +548,8 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
   display: none;
   padding-top: 6px;
 }
-.fbar__pop:hover .fbar__panel,
-.fbar__pop:focus-within .fbar__panel {
+.fbar__pop:not(.fbar__pop--closed):hover .fbar__panel,
+.fbar__pop:not(.fbar__pop--closed):focus-within .fbar__panel {
   display: block;
 }
 .fbar__panel-box {

@@ -1,0 +1,842 @@
+<template>
+  <div class="snippets-panel">
+    <PanelHeader :title="t('snippets.title')" :count="filteredSnippets.length" @close="settings.toggleSnippetsPanel()">
+      <button
+        class="rp-icon-btn snippets-panel__io-btn"
+        type="button"
+        :title="t('snippets.importJson')"
+        :aria-label="t('snippets.importJson')"
+        @click="importSnippetsJson"
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2.5v7.5" />
+          <path d="M5 7.5 8 10.5l3-3" />
+          <path d="M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" />
+        </svg>
+      </button>
+      <button
+        class="rp-icon-btn snippets-panel__io-btn"
+        type="button"
+        :title="t('snippets.exportJson')"
+        :aria-label="t('snippets.exportJson')"
+        @click="exportSnippetsJson"
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 10V2.5" />
+          <path d="M5 5.5 8 2.5l3 3" />
+          <path d="M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" />
+        </svg>
+      </button>
+      <button
+        class="rp-icon-btn"
+        type="button"
+        :title="t('snippets.add')"
+        :aria-label="t('snippets.add')"
+        @click="openCreate"
+      >
+        +
+      </button>
+    </PanelHeader>
+
+    <div class="snippets-panel__toolbar">
+      <input
+        v-model="query"
+        class="snippets-panel__input"
+        type="search"
+        :placeholder="t('snippets.searchPlaceholder')"
+      />
+      <button
+        type="button"
+        class="snippets-panel__new-btn"
+        :title="t('snippets.add')"
+        @click="openCreate"
+      >
+        + {{ t('snippets.add') }}
+      </button>
+    </div>
+
+    <div class="snippets-panel__list" @contextmenu.prevent.stop="openBlankCtx($event)">
+      <div
+        v-for="item in filteredSnippets"
+        :key="item.id"
+        class="snippets-panel__item"
+        :class="{ 'is-pinned': item.pinned }"
+        :title="t('snippets.dblClickHint')"
+        @dblclick="insertSnippet(item)"
+        @contextmenu.prevent.stop="openCtx($event, item)"
+      >
+        <div class="snippets-panel__item-head">
+          <span class="snippets-panel__item-name">{{ item.name }}</span>
+          <span v-if="item.pinned" class="snippets-panel__item-pin">{{ t('snippets.pinned') }}</span>
+          <span v-if="item.category" class="snippets-panel__item-cat">{{ item.category }}</span>
+        </div>
+        <pre class="snippets-panel__item-preview">{{ previewText(item.content) }}</pre>
+      </div>
+
+      <div v-if="filteredSnippets.length === 0" class="snippets-panel__empty">
+        {{ t('snippets.empty') }}
+      </div>
+    </div>
+
+    <!-- Right-click context menu (#726, #738 viewport-clamped, #874 access keys & pin grouping) -->
+    <Teleport to="body">
+      <div
+        v-if="ctxMenu"
+        ref="ctxMenuEl"
+        class="snippets-panel__ctx"
+        role="menu"
+        :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
+        @click.stop
+      >
+        <template v-if="ctxMenu.item">
+          <button data-accesskey="I" @click="insertSnippet(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.insert') }}<span v-if="!isMobile()" class="ctx-acc">(<u>I</u>)</span></span>
+          </button>
+          <button data-accesskey="E" @click="openEdit(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.edit') }}<span v-if="!isMobile()" class="ctx-acc">(<u>E</u>)</span></span>
+          </button>
+          <button data-accesskey="C" @click="duplicateSnippet(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.duplicate') }}<span v-if="!isMobile()" class="ctx-acc">(<u>C</u>)</span></span>
+          </button>
+          <button class="danger" data-accesskey="D" @click="removeSnippet(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.delete') }}<span v-if="!isMobile()" class="ctx-acc">(<u>D</u>)</span></span>
+          </button>
+          <div class="snippets-panel__ctx-sep" />
+        </template>
+        <button data-accesskey="A" @click="openCreate(); ctxMenu = null">
+          <span>+ {{ t('snippets.add') }}<span v-if="!isMobile()" class="ctx-acc">(<u>A</u>)</span></span>
+        </button>
+        <div class="snippets-panel__ctx-sep" />
+        <button @click="importSnippetsJson(); ctxMenu = null">{{ t('snippets.importJson') }}</button>
+        <button @click="exportSnippetsJson(); ctxMenu = null">{{ t('snippets.exportJson') }}</button>
+        <button v-if="snippetsFilePath" @click="revealSnippetsConfig(); ctxMenu = null">{{ t('snippets.revealConfigFile') }}</button>
+        <template v-if="ctxMenu.item">
+          <div class="snippets-panel__ctx-sep" />
+          <button data-accesskey="T" @click="togglePin(ctxMenu.item); ctxMenu = null">
+            <span>{{ ctxMenu.item.pinned ? t('snippets.unpin') : t('snippets.pin') }}<span v-if="!isMobile()" class="ctx-acc">(<u>T</u>)</span></span>
+          </button>
+        </template>
+      </div>
+    </Teleport>
+
+    <!-- Add / Edit modal (#745 i18n keys, #747 ignore drag-select mouseup outside panel) -->
+    <div
+      v-if="editorOpen"
+      class="snippets-panel__modal-mask"
+      @pointerdown="onMaskPointerDown"
+      @pointerup="onMaskPointerUp"
+      @click="onMaskClick"
+    >
+      <div class="snippets-panel__modal">
+        <header class="snippets-panel__modal-head">
+          <h4>{{ editingId ? t('snippets.editTitle') : t('snippets.addTitle') }}</h4>
+          <button class="snippets-panel__close" @click="editorOpen = false">×</button>
+        </header>
+        <div class="snippets-panel__modal-body">
+          <label class="snippets-panel__field">
+            <span>{{ t('snippets.nameLabel') }}</span>
+            <input v-model="draftName" type="text" :placeholder="t('snippets.namePlaceholder')" />
+          </label>
+          <label class="snippets-panel__field">
+            <span>{{ t('snippets.categoryLabel') }}</span>
+            <input v-model="draftCategory" type="text" placeholder="Alert / HTML / Meta" />
+          </label>
+          <label class="snippets-panel__field">
+            <span>{{ t('snippets.contentLabel') }}</span>
+            <textarea
+              ref="draftTextarea"
+              v-model="draftContent"
+              rows="7"
+              :placeholder="t('snippets.contentPlaceholder')"
+            />
+          </label>
+          <div class="snippets-panel__vars">
+            <div class="snippets-panel__vars-label">{{ t('snippets.varsHint') }}</div>
+            <div class="snippets-panel__var-chips">
+              <button
+                v-for="v in SNIPPET_VARIABLES"
+                :key="v.token"
+                type="button"
+                class="snippets-panel__var-chip"
+                :title="settings.language === 'zh' ? v.descZh : v.descEn"
+                @click="appendVarToken(v.token)"
+              >
+                {{ v.token }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <footer class="snippets-panel__modal-foot">
+          <button class="btn-secondary" @click="editorOpen = false">{{ t('snippets.cancel') }}</button>
+          <button class="btn-primary" :disabled="!draftName.trim() || !draftContent" @click="saveDraft">
+            {{ t('snippets.save') }}
+          </button>
+        </footer>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { clampContextMenuPosition } from '../lib/context-menu-position';
+import { isMobile } from '../lib/platform';
+import { confirm as tauriConfirm, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
+import PanelHeader from './panel/PanelHeader.vue';
+import { useSettingsStore } from '../stores/settings';
+import { useCloudSyncStore } from '../stores/cloudSync';
+import { useTabsStore } from '../stores/tabs';
+import { useTilesStore } from '../stores/tiles';
+import { useToastsStore } from '../stores/toasts';
+import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
+import { revealInFileManager } from '../lib/reveal-in-file-manager';
+import { useI18n } from '../i18n';
+import {
+  SNIPPET_VARIABLES,
+  expandSnippet,
+  extractFirstH1Title,
+  loadSnippets,
+  mergeImportedSnippets,
+  parseImportedSnippetsJson,
+  pinSnippet,
+  promoteSnippetOnUse,
+  saveSnippets,
+  serializeSnippetsJson,
+  sortSnippets,
+  syncSnippetsWithDisk,
+  toInsertMarkdownPayload,
+  unpinSnippet,
+  type SnippetItem,
+} from '../lib/snippets';
+
+const props = defineProps<{
+  selectionText?: string;
+}>();
+
+const settings = useSettingsStore();
+const tabs = useTabsStore();
+const tiles = useTilesStore();
+const toasts = useToastsStore();
+const wsIndex = useWorkspaceIndexStore();
+const { t } = useI18n();
+
+const snippets = ref<SnippetItem[]>(loadSnippets());
+const snippetsFilePath = ref<string | null>(null);
+const query = ref('');
+const ctxMenu = ref<{ x: number; y: number; item: SnippetItem | null } | null>(null);
+const ctxMenuEl = ref<HTMLElement | null>(null);
+
+const editorOpen = ref(false);
+const editingId = ref<string | null>(null);
+const draftName = ref('');
+const draftCategory = ref('');
+const draftContent = ref('');
+const draftTextarea = ref<HTMLTextAreaElement | null>(null);
+
+const filteredSnippets = computed(() => {
+  const q = query.value.trim().toLowerCase();
+  if (!q) return snippets.value;
+  return snippets.value.filter(
+    (s) =>
+      s.name.toLowerCase().includes(q) ||
+      (s.category || '').toLowerCase().includes(q) ||
+      s.content.toLowerCase().includes(q),
+  );
+});
+
+function previewText(content: string): string {
+  const oneLine = content.replace(/\s+/g, ' ').trim();
+  return oneLine.length > 90 ? oneLine.slice(0, 90) + '…' : oneLine;
+}
+
+function resolvePrevNextBasenames(activePath: string | undefined): { prev: string; next: string } {
+  if (!activePath) return { prev: '', next: '' };
+  const norm = (p: string) => p.replace(/\\/g, '/');
+  const cur = norm(activePath);
+  const parent = cur.includes('/') ? cur.slice(0, cur.lastIndexOf('/')) : '';
+  const siblings = wsIndex.entries
+    .filter((e) => {
+      const ep = norm(e.path);
+      const eParent = ep.includes('/') ? ep.slice(0, ep.lastIndexOf('/')) : '';
+      return eParent === parent;
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  const idx = siblings.findIndex((e) => norm(e.path) === cur);
+  if (idx < 0) return { prev: '', next: '' };
+  const stripExt = (n: string) => n.replace(/\.[^.]+$/, '');
+  return {
+    prev: idx > 0 ? stripExt(siblings[idx - 1].name) : '',
+    next: idx + 1 < siblings.length ? stripExt(siblings[idx + 1].name) : '',
+  };
+}
+
+function insertSnippet(item: SnippetItem) {
+  const active = tabs.activeTab;
+  const fileName = active?.fileName || '';
+  const filebase = fileName.replace(/\.[^.]+$/, '');
+  const title = active ? extractFirstH1Title(active.content) : '';
+  const { prev, next } = resolvePrevNextBasenames(active?.filePath);
+  const sel = props.selectionText ?? window.getSelection()?.toString() ?? '';
+
+  const expanded = expandSnippet(item.content, {
+    selection: sel,
+    filebase,
+    title,
+    filebaseprev: prev,
+    filebasenext: next,
+    uuid: settings.deviceId,
+  });
+  const payload = toInsertMarkdownPayload(expanded);
+  window.dispatchEvent(
+    new CustomEvent('solomd:insert-markdown', {
+      detail: { snippet: payload, paneId: tiles.focusedPaneId },
+    }),
+  );
+
+  // #857 — recently used snippets rise inside the unpinned list; pins never move.
+  snippets.value = promoteSnippetOnUse(snippets.value, item.id);
+  saveSnippets(snippets.value);
+}
+
+/** #857 — insert an unpinned snippet at the top of the unpinned block. */
+function insertUnpinned(items: SnippetItem[], item: SnippetItem): SnippetItem[] {
+  const at = items.findIndex((s) => !s.pinned);
+  const next = items.slice();
+  next.splice(at < 0 ? next.length : at, 0, item);
+  return next;
+}
+
+function togglePin(item: SnippetItem) {
+  snippets.value = item.pinned
+    ? unpinSnippet(snippets.value, item.id)
+    : pinSnippet(snippets.value, item.id);
+  saveSnippets(snippets.value);
+}
+
+function openCreate() {
+  editingId.value = null;
+  draftName.value = '';
+  draftCategory.value = '';
+  draftContent.value = '';
+  editorOpen.value = true;
+}
+
+function openEdit(item: SnippetItem) {
+  editingId.value = item.id;
+  draftName.value = item.name;
+  draftCategory.value = item.category || '';
+  draftContent.value = item.content;
+  editorOpen.value = true;
+}
+
+function duplicateSnippet(item: SnippetItem) {
+  const { pinned: _pinned, pinnedAt: _pinnedAt, ...rest } = item;
+  const copy: SnippetItem = {
+    ...rest,
+    id: `snip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: `${item.name} (Copy)`,
+    updatedAt: Date.now(),
+  };
+  snippets.value = insertUnpinned(snippets.value, copy);
+  saveSnippets(snippets.value);
+}
+
+function saveDraft() {
+  const name = draftName.value.trim();
+  if (!name || !draftContent.value) return;
+  if (editingId.value) {
+    snippets.value = snippets.value.map((s) =>
+      s.id === editingId.value
+        ? {
+            ...s,
+            name,
+            category: draftCategory.value.trim() || undefined,
+            content: draftContent.value,
+            updatedAt: Date.now(),
+          }
+        : s,
+    );
+  } else {
+    const created: SnippetItem = {
+      id: `snip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      category: draftCategory.value.trim() || undefined,
+      content: draftContent.value,
+      updatedAt: Date.now(),
+    };
+    snippets.value = insertUnpinned(snippets.value, created);
+  }
+  saveSnippets(snippets.value);
+  editorOpen.value = false;
+}
+
+// #747 — require both pointerdown and pointerup on the backdrop itself so
+// drag-selecting text inside inputs/textarea and releasing outside does not
+// accidentally dismiss the snippet modal.
+let maskPointerDown = false;
+let maskPointerUp = false;
+function onMaskPointerDown(e: PointerEvent) {
+  maskPointerDown = e.button === 0 && e.target === e.currentTarget;
+  maskPointerUp = false;
+}
+function onMaskPointerUp(e: PointerEvent) {
+  maskPointerUp = e.target === e.currentTarget;
+}
+function onMaskClick(e: MouseEvent) {
+  const ok = maskPointerDown && maskPointerUp && e.target === e.currentTarget;
+  maskPointerDown = false;
+  maskPointerUp = false;
+  if (ok) editorOpen.value = false;
+}
+
+async function removeSnippet(item: SnippetItem) {
+  // #746 — confirm before deleting a snippet so accidental clicks cannot lose data.
+  const msg = t('snippets.confirmDelete', { name: item.name });
+  let approved = false;
+  try {
+    approved = await tauriConfirm(msg, {
+      title: t('snippets.delete'),
+      kind: 'warning',
+    });
+  } catch {
+    approved = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm(msg)
+      : true;
+  }
+  if (!approved) return;
+  snippets.value = snippets.value.filter((s) => s.id !== item.id);
+  saveSnippets(snippets.value);
+}
+
+function appendVarToken(token: string) {
+  const el = draftTextarea.value;
+  if (el) {
+    const start = el.selectionStart ?? draftContent.value.length;
+    const end = el.selectionEnd ?? draftContent.value.length;
+    draftContent.value =
+      draftContent.value.slice(0, start) + token + draftContent.value.slice(end);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start + token.length, start + token.length);
+    });
+  } else {
+    draftContent.value += token;
+  }
+}
+
+function openCtxMenuAt(rawX: number, rawY: number, item: SnippetItem | null) {
+  window.dispatchEvent(new CustomEvent('solomd:close-menus', { detail: { except: 'snippets-ctx' } }));
+  const est = clampContextMenuPosition(rawX, rawY, 175, item ? 290 : 120, window.innerWidth, window.innerHeight);
+  ctxMenu.value = { x: est.x, y: est.y, item };
+  void nextTick(() => {
+    const el = ctxMenuEl.value;
+    if (!el || !ctxMenu.value) return;
+    const r = el.getBoundingClientRect();
+    const clamped = clampContextMenuPosition(rawX, rawY, r.width, r.height, window.innerWidth, window.innerHeight);
+    ctxMenu.value = { ...ctxMenu.value, x: clamped.x, y: clamped.y };
+  });
+}
+
+function openCtx(e: MouseEvent, item: SnippetItem) {
+  openCtxMenuAt(e.clientX, e.clientY, item);
+}
+
+function openBlankCtx(e: MouseEvent) {
+  openCtxMenuAt(e.clientX, e.clientY, null);
+}
+
+function closeCtx() {
+  ctxMenu.value = null;
+}
+
+function onGlobalPointerDown(e: MouseEvent) {
+  if (!ctxMenu.value) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('.snippets-panel__ctx')) return;
+  ctxMenu.value = null;
+}
+
+function onGlobalCloseMenus(e: Event) {
+  const except = (e as CustomEvent<{ except?: string }>).detail?.except;
+  if (except !== 'snippets-ctx') ctxMenu.value = null;
+}
+
+function onCtxMenuKeydown(e: KeyboardEvent) {
+  if (!ctxMenu.value) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    ctxMenu.value = null;
+    return;
+  }
+  let key = '';
+  if (e.key && /^[a-zA-Z]$/.test(e.key)) {
+    key = e.key.toUpperCase();
+  } else if (e.code && /^Key[A-Z]$/.test(e.code)) {
+    key = e.code.slice(3);
+  }
+  if (!key) return;
+  const btn = ctxMenuEl.value?.querySelector<HTMLButtonElement>(
+    `button[data-accesskey="${key}"]:not(:disabled)`,
+  );
+  if (btn) {
+    e.preventDefault();
+    e.stopPropagation();
+    btn.click();
+  }
+}
+
+async function exportSnippetsJson() {
+  const json = serializeSnippetsJson(snippets.value);
+  try {
+    const targetPath = await saveDialog({
+      defaultPath: 'solomd-snippets.json',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (!targetPath) return;
+    await invoke('write_file', { path: targetPath, content: json, encoding: 'UTF-8' });
+    toasts.success(t('snippets.exportSuccess', { count: snippets.value.length }));
+  } catch (e) {
+    toasts.error(t('snippets.exportFailed', { error: String(e) }));
+  }
+}
+
+async function importSnippetsJson() {
+  try {
+    const selected = await openDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    const filePath = Array.isArray(selected) ? selected[0] : selected;
+    if (!filePath) return;
+    const rawRes = await invoke<string | { content?: string }>('read_file', { path: filePath });
+    const raw = typeof rawRes === 'string' ? rawRes : (rawRes?.content ?? '');
+    const imported = parseImportedSnippetsJson(raw);
+    if (!imported) {
+      toasts.error(t('snippets.importInvalid'));
+      return;
+    }
+    const merged = mergeImportedSnippets(snippets.value, imported, 'merge');
+    if (merged.added === 0 && merged.updated === 0) {
+      toasts.info(t('snippets.importNoChanges'));
+      return;
+    }
+    snippets.value = sortSnippets(merged.items);
+    saveSnippets(snippets.value);
+    toasts.success(t('snippets.importSuccess', { added: merged.added, updated: merged.updated }));
+  } catch (e) {
+    toasts.error(t('snippets.importFailed', { error: String(e) }));
+  }
+}
+
+async function revealSnippetsConfig() {
+  if (!snippetsFilePath.value) return;
+  try {
+    await revealInFileManager(snippetsFilePath.value);
+  } catch {
+    /* ignore */
+  }
+}
+
+onMounted(() => {
+  // #812 — Ensure `${uuid}` snippet variable uses the same backend Device ID as sync logs.
+  void useCloudSyncStore().ensureDeviceId().catch(() => {});
+  // Sync with `<app_config_dir>/snippets.json` so copying snippets.json across machines works automatically.
+  void syncSnippetsWithDisk(snippets.value)
+    .then((res) => {
+      snippetsFilePath.value = res.filePath;
+      if (res.loadedFromDisk) {
+        snippets.value = res.items;
+      }
+    })
+    .catch(() => {});
+  window.addEventListener('mousedown', onGlobalPointerDown, true);
+  window.addEventListener('contextmenu', onGlobalPointerDown, true);
+  window.addEventListener('keydown', onCtxMenuKeydown, true);
+  window.addEventListener('click', closeCtx);
+  window.addEventListener('solomd:close-menus', onGlobalCloseMenus);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('mousedown', onGlobalPointerDown, true);
+  window.removeEventListener('contextmenu', onGlobalPointerDown, true);
+  window.removeEventListener('keydown', onCtxMenuKeydown, true);
+  window.removeEventListener('click', closeCtx);
+  window.removeEventListener('solomd:close-menus', onGlobalCloseMenus);
+});
+</script>
+
+<style scoped>
+.snippets-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  font-size: 13px;
+}
+.snippets-panel__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.snippets-panel__input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+}
+.snippets-panel__new-btn {
+  flex-shrink: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--fg);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.snippets-panel__new-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.snippets-panel__list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.snippets-panel__item {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 9px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+.snippets-panel__item:hover {
+  border-color: var(--accent);
+}
+.snippets-panel__item.is-pinned {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+.snippets-panel__item-pin {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.snippets-panel__item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+.snippets-panel__item-name {
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.snippets-panel__item-cat {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-soft);
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+.snippets-panel__item-preview {
+  margin: 0;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.snippets-panel__ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border);
+}
+.snippets-panel__empty {
+  text-align: center;
+  padding: 24px 12px;
+  color: var(--fg-muted);
+}
+.snippets-panel__ctx {
+  position: fixed;
+  z-index: 2000;
+  background: var(--bg-elevated, var(--bg));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  min-width: 120px;
+}
+.snippets-panel__ctx button {
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  padding: 6px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.snippets-panel__ctx button:hover,
+.snippets-panel__ctx button:focus-visible {
+  background: var(--bg-hover);
+  color: var(--accent);
+  outline: none;
+}
+.snippets-panel__ctx button.danger:hover {
+  color: var(--danger, #e53935);
+}
+.snippets-panel__ctx button.danger {
+  color: var(--danger, #e53935);
+}
+.snippets-panel__ctx .ctx-acc {
+  margin-left: 2px;
+  opacity: 0.85;
+}
+.snippets-panel__ctx .ctx-acc u {
+  text-underline-offset: 2px;
+}
+.snippets-panel__modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 2100;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.snippets-panel__modal {
+  width: min(520px, 92vw);
+  max-height: 85vh;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+}
+.snippets-panel__modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.snippets-panel__modal-head h4 {
+  margin: 0;
+  font-size: 14px;
+}
+.snippets-panel__close {
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 18px;
+  cursor: pointer;
+}
+.snippets-panel__modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.snippets-panel__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.snippets-panel__field input,
+.snippets-panel__field textarea {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: var(--bg-soft);
+  color: var(--fg);
+  font-size: 12px;
+  font-family: inherit;
+}
+.snippets-panel__field textarea {
+  font-family: var(--font-mono, monospace);
+  resize: vertical;
+}
+.snippets-panel__vars-label {
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin-bottom: 6px;
+}
+.snippets-panel__var-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.snippets-panel__var-chip {
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--fg);
+  cursor: pointer;
+}
+.snippets-panel__var-chip:hover {
+  border-color: var(--accent);
+}
+.snippets-panel__modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+}
+.btn-secondary,
+.btn-primary {
+  padding: 6px 14px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.btn-secondary {
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+.btn-primary {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+}
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+</style>

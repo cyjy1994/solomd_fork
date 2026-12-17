@@ -1,7 +1,14 @@
 import { ref } from 'vue';
 import { checkForUpdate, downloadAndInstallUpdate } from '../lib/check-update';
+import { appendLocalLog } from '../lib/app-log';
+import {
+  clearUpgradeRestorePending,
+  markUpgradeRestorePending,
+} from '../lib/upgrade-restore';
 import { useToastsStore } from '../stores/toasts';
 import { useTabsStore } from '../stores/tabs';
+import { useTilesStore } from '../stores/tiles';
+import { useSettingsStore } from '../stores/settings';
 import { useFiles } from './useFiles';
 import { useI18n } from '../i18n';
 import type { Tab } from '../types';
@@ -19,38 +26,78 @@ export function countUnsavedTabs(
   ).length;
 }
 
+function flushAndPersistUpgradeSession(cleanVer?: string): void {
+  const tabs = useTabsStore();
+  const tiles = useTilesStore();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('solomd:flush-content-sync'));
+  }
+  tabs.persist();
+  tiles.persist();
+  if (cleanVer) {
+    markUpgradeRestorePending(cleanVer);
+  }
+}
+
 async function startDownloadAndInstall(cleanVer: string, isZh: boolean): Promise<void> {
   const toasts = useToastsStore();
   const tabs = useTabsStore();
+  const settings = useSettingsStore();
   const files = useFiles();
+  const autoRelaunch = settings.autoRelaunchAfterUpdate !== false;
+
+  // Discussion #816 — Snapshot active tabs, cursor positions, and split-pane layout
+  // BEFORE downloading/invoking the installer so a fast process exit can never race.
+  flushAndPersistUpgradeSession(cleanVer);
+  appendLocalLog(`开始下载新版本 v${cleanVer}`);
 
   const initMsg = isZh
     ? `正在下载更新 v${cleanVer}…`
     : `Downloading update v${cleanVer}…`;
   const toastId = toasts.push(initMsg, 'info', 0);
 
-  const ok = await downloadAndInstallUpdate(cleanVer, (p) => {
-    const item = toasts.items.find((it) => it.id === toastId);
-    if (!item) return;
-    const pct = p.percent != null ? ` ${p.percent}%` : '';
-    const src = p.source ? ` (${p.source})` : '';
-    item.message = isZh
-      ? `正在下载更新 v${cleanVer}${pct}${src}…`
-      : `Downloading update v${cleanVer}${pct}${src}…`;
-  });
+  const ok = await downloadAndInstallUpdate(
+    cleanVer,
+    (p) => {
+      const item = toasts.items.find((it) => it.id === toastId);
+      if (!item) return;
+      const pct = p.percent != null ? ` ${p.percent}%` : '';
+      const src = p.source ? ` (${p.source})` : '';
+      item.message = isZh
+        ? `正在下载更新 v${cleanVer}${pct}${src}…`
+        : `Downloading update v${cleanVer}${pct}${src}…`;
+    },
+    { autoRelaunch },
+  );
 
   toasts.resolve(toastId);
   if (ok) {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new Event('solomd:flush-content-sync'));
-    }
-    tabs.persist();
+    appendLocalLog(`新版本 v${cleanVer} 下载完成`);
+    // Re-flush in case the user typed while the installer was downloading.
+    flushAndPersistUpgradeSession(cleanVer);
+    const isPortable = ok === 'portable';
     const stillDirty = countUnsavedTabs(tabs.tabs, (id) => tabs.isDirty(id));
     if (stillDirty > 0) {
       toasts.push(
         isZh
-          ? `v${cleanVer} 下载完成，正在启动安装程序（仍有 ${stillDirty} 个未保存文档）`
-          : `v${cleanVer} downloaded — launching installer (${stillDirty} unsaved document(s))`,
+          ? `v${cleanVer} ${
+              isPortable
+                ? autoRelaunch
+                  ? '便携版下载完成，正在原地替换并重启'
+                  : '便携版下载完成，正在原地替换'
+                : autoRelaunch
+                  ? '下载完成，正在启动安装程序（完成后将自动重启并恢复现场）'
+                  : '下载完成，正在启动安装程序'
+            }（仍有 ${stillDirty} 个未保存文档）`
+          : `v${cleanVer} ${
+              isPortable
+                ? autoRelaunch
+                  ? 'portable update ready — replacing in place and restarting'
+                  : 'portable update ready — replacing in place'
+                : autoRelaunch
+                  ? 'downloaded — launching installer (will relaunch and restore session automatically)'
+                  : 'downloaded — launching installer'
+            } (${stillDirty} unsaved document(s))`,
         'warning',
         0,
         () => { void files.saveAll(); },
@@ -59,11 +106,26 @@ async function startDownloadAndInstall(cleanVer: string, isZh: boolean): Promise
     } else {
       toasts.success(
         isZh
-          ? `v${cleanVer} 下载完成，正在启动安装程序…`
-          : `v${cleanVer} downloaded — launching installer…`,
+          ? isPortable
+            ? autoRelaunch
+              ? `v${cleanVer} 便携版下载完成，正在原地替换并自动重启恢复上次状态…`
+              : `v${cleanVer} 便携版下载完成，正在原地替换…`
+            : autoRelaunch
+              ? `v${cleanVer} 下载完成，安装完成后将自动重启并恢复当前打开状态…`
+              : `v${cleanVer} 下载完成，正在启动安装程序…`
+          : isPortable
+            ? autoRelaunch
+              ? `v${cleanVer} portable update ready — replacing in place and relaunching…`
+              : `v${cleanVer} portable update ready — replacing in place…`
+            : autoRelaunch
+              ? `v${cleanVer} downloaded — launching installer; SoloMD will relaunch and restore your session automatically…`
+              : `v${cleanVer} downloaded — launching installer…`,
         5000,
       );
     }
+  } else {
+    appendLocalLog(`新版本 v${cleanVer} 下载未完成或已取消`);
+    clearUpgradeRestorePending();
   }
 }
 
@@ -127,18 +189,24 @@ export function useUpdateCheck() {
   async function manualCheckUpdate(): Promise<void> {
     if (checking.value) return;
     checking.value = true;
+    appendLocalLog('检查更新...');
     try {
       const r = await checkForUpdate();
       if (r.error) {
+        appendLocalLog('检查更新失败');
         // Both solomd.app proxy + GitHub/Gitee direct failed (offline / DNS / etc).
         // Don't lie to the user with "up to date" — show a real error.
         toasts.error(t('settings.updateCheckFailed'));
       } else if (r.hasUpdate && r.latest) {
+        const cleanVer = r.latest.replace(/^v/, '');
+        appendLocalLog(`发现新版本 v${cleanVer}`);
         await runDirectUpdateInstall(r.latest);
       } else {
+        appendLocalLog('检查更新完成：当前已是最新版本');
         toasts.info(t('settings.upToDate'));
       }
     } catch (e) {
+      appendLocalLog(`检查更新异常：${String(e)}`);
       toasts.error(String(e));
     } finally {
       checking.value = false;

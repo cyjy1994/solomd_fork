@@ -18,7 +18,6 @@ export type FormatKind =
   | 'bold'
   | 'underline'
   | 'italic'
-  | 'underline'
   | 'strike'
   | 'highlight'
   | 'code'
@@ -226,6 +225,31 @@ function toggleTag(doc: string, from: number, to: number, tag: 'u' | 'sub' | 'su
       selFrom: s - open.length,
       selTo: e - open.length,
     };
+  }
+  const ls = from > 0 ? doc.lastIndexOf('\n', from - 1) + 1 : 0;
+  let le = doc.indexOf('\n', to);
+  if (le < 0) le = doc.length;
+  if (doc.indexOf('\n', from) < 0 || doc.indexOf('\n', from) >= to) {
+    const line = doc.slice(ls, le);
+    let idx = 0;
+    while (idx < line.length) {
+      const o = line.indexOf(open, idx);
+      if (o < 0) break;
+      const c = line.indexOf(close, o + open.length);
+      if (c < 0) break;
+      const openEnd = ls + o + open.length;
+      const closeStart = ls + c;
+      if (closeStart > openEnd && from >= openEnd && to <= closeStart) {
+        return {
+          from: ls + o,
+          to: closeStart + close.length,
+          insert: doc.slice(openEnd, closeStart),
+          selFrom: from - open.length,
+          selTo: to - open.length,
+        };
+      }
+      idx = c + close.length;
+    }
   }
   return { from: s, to: e, insert: open + inner + close, selFrom: s + open.length, selTo: e + open.length };
 }
@@ -534,29 +558,52 @@ function toggleUnorderedList(doc: string, from: number, to: number): FormatEdit 
       };
       const cur = splitLine(lines[curIdx].text);
       if (!cur.blank && !isBlockStopLine(cur.rest)) {
-        // 1. Contiguous block of plain/UL lines (at the same quote depth) with at least one plain line
+        // 1. Contiguous block of plain/UL lines (at the same quote depth & indent),
+        //    skipping deeper-indented child lines (e.g. 2nd-level sub-lists or
+        //    indented code blocks) so re-enabling UL after toggling off never gets
+        //    broken by nested children.
         if (!ANY_LIST.test(cur.rest) || UL.test(cur.rest)) {
-          const isPlainOrUl = (i: number): boolean => {
-            if (enclosingFence(doc, lines[i].start, lines[i].end)) return false;
-            const info = splitLine(lines[i].text);
-            if (info.blank || info.qDepth !== cur.qDepth || isBlockStopLine(info.rest)) return false;
-            if (info.indW !== cur.indW) return false;
-            if (ANY_LIST.test(info.rest) && !UL.test(info.rest)) return false;
-            return true;
-          };
+          const siblings = new Set<number>([curIdx]);
           let first = curIdx;
           let last = curIdx;
-          while (first > 0 && isPlainOrUl(first - 1)) first--;
-          while (last + 1 < lines.length && isPlainOrUl(last + 1)) last++;
-          let hasPlain = false;
-          for (let i = first; i <= last; i++) {
-            if (!UL.test(splitLine(lines[i].text).rest)) {
-              hasPlain = true;
-              break;
-            }
+          const isIndentedFenceInPlain = (i: number): 'inside' | 'stop' | 'none' => {
+            const fence = enclosingFence(doc, lines[i].start, lines[i].end);
+            if (!fence) return 'none';
+            const fEnd = doc.indexOf('\n', fence[0]);
+            const opener = splitLine(doc.slice(fence[0], fEnd < 0 ? doc.length : fEnd));
+            return opener.qDepth === cur.qDepth && opener.indW > cur.indW ? 'inside' : 'stop';
+          };
+          for (let i = curIdx - 1; i >= 0; i--) {
+            const fState = isIndentedFenceInPlain(i);
+            if (fState === 'inside') continue;
+            if (fState === 'stop') break;
+            const info = splitLine(lines[i].text);
+            if (info.blank || info.qDepth !== cur.qDepth) break;
+            if (info.indW < cur.indW) break;
+            if (info.indW > cur.indW) continue;
+            if (isBlockStopLine(info.rest)) break;
+            if (ANY_LIST.test(info.rest) && !UL.test(info.rest)) break;
+            siblings.add(i);
+            first = i;
           }
-          if (first < last && hasPlain) {
-            const rewritten = lines.slice(first, last + 1).map((l) => {
+          for (let i = curIdx + 1; i < lines.length; i++) {
+            const fState = isIndentedFenceInPlain(i);
+            if (fState === 'inside') continue;
+            if (fState === 'stop') break;
+            const info = splitLine(lines[i].text);
+            if (info.blank || info.qDepth !== cur.qDepth) break;
+            if (info.indW < cur.indW) break;
+            if (info.indW > cur.indW) continue;
+            if (isBlockStopLine(info.rest)) break;
+            if (ANY_LIST.test(info.rest) && !UL.test(info.rest)) break;
+            siblings.add(i);
+            last = i;
+          }
+          const hasPlain = Array.from(siblings).some((i) => !UL.test(splitLine(lines[i].text).rest));
+          if (siblings.size > 1 && hasPlain) {
+            const rewritten = lines.slice(first, last + 1).map((l, idx) => {
+              const lineIdx = first + idx;
+              if (!siblings.has(lineIdx)) return l.text;
               const info = splitLine(l.text);
               const body = info.rest.replace(ANY_LIST, '').replace(/^[ \t]*/, '');
               return `${normalizeQuotePrefix(info.q)}${info.ind}- ${body}`;
@@ -620,11 +667,35 @@ function toggleUnorderedList(doc: string, from: number, to: number): FormatEdit 
             }
           }
           const hasNonUl = Array.from(siblings).some((i) => !UL.test(splitLine(lines[i].text).rest));
-          if (siblings.size > 1 && (!UL.test(cur.rest) || hasNonUl)) {
+          if (siblings.size > 1) {
+            const removeAll = UL.test(cur.rest) && !hasNonUl;
+            let activeChildDelta = 0;
             const rewritten = lines.slice(first, last + 1).map((l, idx) => {
               const lineIdx = first + idx;
-              if (!siblings.has(lineIdx)) return l.text;
+              if (!siblings.has(lineIdx)) {
+                if (activeChildDelta !== 0 && !removeAll) {
+                  const info = splitLine(l.text);
+                  if (!info.blank && info.indW > cur.indW) {
+                    if (activeChildDelta < 0) {
+                      const trim = Math.min(-activeChildDelta, info.ind.length);
+                      if (trim > 0 && /^ +$/.test(info.ind.slice(0, trim))) {
+                        return `${info.q}${info.rest.slice(trim)}`;
+                      }
+                    } else {
+                      return `${info.q}${' '.repeat(activeChildDelta)}${info.rest}`;
+                    }
+                  }
+                }
+                return l.text;
+              }
               const info = splitLine(l.text);
+              if (removeAll) {
+                activeChildDelta = 0;
+                return `${info.q}${info.rest.replace(UL, '$1')}`;
+              }
+              const oldMarkerMatch = ANY_LIST.exec(info.rest);
+              const oldMarkerLen = oldMarkerMatch ? oldMarkerMatch[0].length - info.ind.length : 2;
+              activeChildDelta = 2 - oldMarkerLen;
               const body = info.rest.replace(ANY_LIST, '').replace(/^[ \t]*/, '');
               return `${normalizeQuotePrefix(info.q)}${info.ind}- ${body}`;
             });
@@ -673,32 +744,55 @@ function toggleOrderedList(doc: string, from: number, to: number): FormatEdit {
       const cur = splitLine(lines[curIdx].text);
       if (!cur.blank && !isBlockStopLine(cur.rest)) {
         // First check if `cur` is part of a contiguous block of plain/OL lines
-        // (at the same quote depth) that has at least one plain line to convert.
+        // (at the same quote depth & indent) that has at least one plain line to
+        // convert, skipping deeper-indented child lines (e.g. 2nd-level lists)
+        // so re-enabling OL after toggling off never gets broken by nested children.
         if (!ANY_LIST.test(cur.rest) || OL.test(cur.rest)) {
-          const isPlainOrOl = (i: number): boolean => {
-            if (enclosingFence(doc, lines[i].start, lines[i].end)) return false;
-            const info = splitLine(lines[i].text);
-            if (info.blank || info.qDepth !== cur.qDepth || isBlockStopLine(info.rest)) return false;
-            if (info.indW !== cur.indW) return false;
-            if (ANY_LIST.test(info.rest) && !OL.test(info.rest)) return false;
-            return true;
-          };
+          const siblings = new Set<number>([curIdx]);
           let first = curIdx;
           let last = curIdx;
-          while (first > 0 && isPlainOrOl(first - 1)) first--;
-          while (last + 1 < lines.length && isPlainOrOl(last + 1)) last++;
-          let hasPlain = false;
-          for (let i = first; i <= last; i++) {
-            if (!OL.test(splitLine(lines[i].text).rest)) {
-              hasPlain = true;
-              break;
-            }
+          const isIndentedFenceInPlain = (i: number): 'inside' | 'stop' | 'none' => {
+            const fence = enclosingFence(doc, lines[i].start, lines[i].end);
+            if (!fence) return 'none';
+            const fEnd = doc.indexOf('\n', fence[0]);
+            const opener = splitLine(doc.slice(fence[0], fEnd < 0 ? doc.length : fEnd));
+            return opener.qDepth === cur.qDepth && opener.indW > cur.indW ? 'inside' : 'stop';
+          };
+          for (let i = curIdx - 1; i >= 0; i--) {
+            const fState = isIndentedFenceInPlain(i);
+            if (fState === 'inside') continue;
+            if (fState === 'stop') break;
+            const info = splitLine(lines[i].text);
+            if (info.blank || info.qDepth !== cur.qDepth) break;
+            if (info.indW < cur.indW) break;
+            if (info.indW > cur.indW) continue;
+            if (isBlockStopLine(info.rest)) break;
+            if (ANY_LIST.test(info.rest) && !OL.test(info.rest)) break;
+            siblings.add(i);
+            first = i;
           }
-          if (first < last && hasPlain) {
+          for (let i = curIdx + 1; i < lines.length; i++) {
+            const fState = isIndentedFenceInPlain(i);
+            if (fState === 'inside') continue;
+            if (fState === 'stop') break;
+            const info = splitLine(lines[i].text);
+            if (info.blank || info.qDepth !== cur.qDepth) break;
+            if (info.indW < cur.indW) break;
+            if (info.indW > cur.indW) continue;
+            if (isBlockStopLine(info.rest)) break;
+            if (ANY_LIST.test(info.rest) && !OL.test(info.rest)) break;
+            siblings.add(i);
+            last = i;
+          }
+          const hasPlain = Array.from(siblings).some((i) => !OL.test(splitLine(lines[i].text).rest));
+          if (siblings.size > 1 && hasPlain) {
+            let num = 1;
             const rewritten = lines.slice(first, last + 1).map((l, idx) => {
+              const lineIdx = first + idx;
+              if (!siblings.has(lineIdx)) return l.text;
               const info = splitLine(l.text);
               const body = info.rest.replace(ANY_LIST, '').replace(/^[ \t]*/, '');
-              return `${normalizeQuotePrefix(info.q)}${info.ind}${idx + 1}. ${body}`;
+              return `${normalizeQuotePrefix(info.q)}${info.ind}${num++}. ${body}`;
             });
             const spanStart = lines[first].start;
             const spanEnd = lines[last].end;
@@ -760,14 +854,39 @@ function toggleOrderedList(doc: string, from: number, to: number): FormatEdit {
             }
           }
           const hasNonOl = Array.from(siblings).some((i) => !OL.test(splitLine(lines[i].text).rest));
-          if (siblings.size > 1 && (!OL.test(cur.rest) || hasNonOl)) {
+          if (siblings.size > 1) {
+            const removeAll = OL.test(cur.rest) && !hasNonOl;
             let num = 1;
+            let activeChildDelta = 0;
             const rewritten = lines.slice(first, last + 1).map((l, idx) => {
               const lineIdx = first + idx;
-              if (!siblings.has(lineIdx)) return l.text;
+              if (!siblings.has(lineIdx)) {
+                if (activeChildDelta !== 0 && !removeAll) {
+                  const info = splitLine(l.text);
+                  if (!info.blank && info.indW > cur.indW) {
+                    if (activeChildDelta > 0) {
+                      return `${info.q}${' '.repeat(activeChildDelta)}${info.rest}`;
+                    } else {
+                      const trim = Math.min(-activeChildDelta, info.ind.length);
+                      if (trim > 0 && /^ +$/.test(info.ind.slice(0, trim))) {
+                        return `${info.q}${info.rest.slice(trim)}`;
+                      }
+                    }
+                  }
+                }
+                return l.text;
+              }
               const info = splitLine(l.text);
+              if (removeAll) {
+                activeChildDelta = 0;
+                return `${info.q}${info.rest.replace(OL, '$1')}`;
+              }
+              const marker = `${num++}. `;
+              const oldMarkerMatch = ANY_LIST.exec(info.rest);
+              const oldMarkerLen = oldMarkerMatch ? oldMarkerMatch[0].length - info.ind.length : marker.length;
+              activeChildDelta = marker.length - oldMarkerLen;
               const body = info.rest.replace(ANY_LIST, '').replace(/^[ \t]*/, '');
-              return `${normalizeQuotePrefix(info.q)}${info.ind}${num++}. ${body}`;
+              return `${normalizeQuotePrefix(info.q)}${info.ind}${marker}${body}`;
             });
             const spanStart = lines[first].start;
             const spanEnd = lines[last].end;

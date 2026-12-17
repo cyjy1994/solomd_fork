@@ -11,6 +11,9 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
@@ -889,4 +892,39 @@ test('externalSearchQueryField stores Global Search query and clears on edit or 
     },
   } as unknown as EditorView);
   assert.equal(state.field(externalSearchQueryField), '');
+});
+
+test('#732: linked badge images inside <div align="center"> still render ImageWidgets when cursor is inside the HTML block', () => {
+  const doc = [
+    '<div align="center">',
+    '',
+    '# 缠论线段自动划分',
+    '',
+    '[![预发布](https://img.shields.io/badge/预发布-v0.1.0--rc.2-e9b45c?style=flat-square)](https://github.com/example/repo/releases/tag/v0.1.0-rc.2)',
+    '[![适用平台](https://img.shields.io/badge/适用-通达信_Windows-76cbb4?style=flat-square)](#安装说明)',
+    '[![开源许可](https://img.shields.io/badge/开源-MIT-8aa3c3?style=flat-square)](LICENSE)',
+    '',
+    '</div>',
+  ].join('\n');
+
+  // Cursor on line 1 (`<div align="center">`, default on file open):
+  // HtmlBlockWidget does not replace the block, so inner badge lines must
+  // still produce ImageWidgets rather than being skipped as raw text.
+  const insideHits = widgets(doc, 1).filter((w) => w.widgetName === 'ImageWidget');
+  assert.equal(
+    insideHits.length,
+    3,
+    `expected 3 ImageWidgets inside <div align="center"> when cursor is on line 1, got ${insideHits.length}`,
+  );
+});
+
+test('#861: clicking a TOC entry scrolls the heading to the top of the viewport', () => {
+  const src = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'cm-live-blocks.ts'),
+    'utf8',
+  );
+  const from = src.indexOf('cm-live-toc__link');
+  const tocClick = src.slice(from, src.indexOf('view.focus();', from));
+  assert.match(tocClick, /EditorView\.scrollIntoView\(pos, \{ y: 'start', yMargin: 8 \}\)/);
+  assert.doesNotMatch(tocClick, /scrollIntoView: true/);
 });

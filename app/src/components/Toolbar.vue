@@ -5,11 +5,17 @@ import BrandMark from './BrandMark.vue';
 import PomodoroPopover from './PomodoroPopover.vue';
 import ToolbarCustomizeModal from './ToolbarCustomizeModal.vue';
 import { useTabsStore } from '../stores/tabs';
-import { useSettingsStore } from '../stores/settings';
+import { useSettingsStore, themeFamily } from '../stores/settings';
 import { useWorkspaceStore } from '../stores/workspace';
 import { useTilesStore } from '../stores/tiles';
 import { useGitQuickActions } from '../composables/useGitQuickActions';
-import { normalizeToolbarItems, type ToolbarItemId } from '../lib/toolbar-items';
+import {
+  defaultIconForCommand,
+  isCustomGlyphIcon,
+  normalizeToolbarItems,
+  type ToolbarItemId,
+} from '../lib/toolbar-items';
+import { useCommands } from '../composables/useCommands';
 import { track } from '../lib/telemetry';
 import { getPlainSelection } from '../lib/plain-selection';
 import { useFiles } from '../composables/useFiles';
@@ -30,6 +36,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { isIOS, isMobile, isWindowsDesktop, usesCommandKey } from '../lib/platform';
 import { macTitleBar, winTitleBar } from '../lib/chrome';
 import { displayTabTitle } from '../lib/tab-title';
+import { isHtmlTab } from '../lib/html-preview';
+import { isExcalidrawTab } from '../lib/excalidraw';
 
 const hasTauriShell = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
@@ -90,23 +98,46 @@ const toasts = useToastsStore();
 const gitQuick = useGitQuickActions();
 
 const isMarkdown = computed(() => tabs.activeTab?.language === 'markdown');
+const isHtml = computed(() => isHtmlTab(tabs.activeTab));
+const isExcalidraw = computed(() => isExcalidrawTab(tabs.activeTab));
+const canPreview = computed(() => isMarkdown.value || isHtml.value || isExcalidraw.value);
 
-// #622 — Customizable toolbar items & docking into the Windows titlebar
+// #622 / #644 — Customizable toolbar items & docking into the Windows titlebar
 // right after the menubar so the entire tab-bar row belongs to open tabs.
 const customizeOpen = ref(false);
-const titlebarSlotReady = ref(false);
-const activeToolbarItems = computed(() => new Set(normalizeToolbarItems(settings.toolbarItems)));
+const allPaletteCommands = computed(() => useCommands());
+const normalizedToolbarItems = computed(() => normalizeToolbarItems(settings.toolbarItems));
+const activeToolbarItems = computed(() => new Set(normalizedToolbarItems.value));
+const customCommandItems = computed(() => {
+  const cmdMap = new Map(allPaletteCommands.value.map((c) => [c.id, c]));
+  return normalizedToolbarItems.value
+    .filter((id) => id.startsWith('cmd:'))
+    .map((id) => {
+      const cmdId = id.slice(4);
+      const cmd = cmdMap.get(cmdId);
+      const localized = t(`cmd.${cmdId}`);
+      const label = localized && localized !== `cmd.${cmdId}` ? localized : (cmd?.title ?? cmdId);
+      const icon = settings.toolbarItemIcons?.[id] || defaultIconForCommand(cmdId);
+      return { id, cmdId, label, icon, run: cmd?.run };
+    })
+    .filter((entry) => typeof entry.run === 'function');
+});
 function hasToolbarItem(id: ToolbarItemId): boolean {
   return activeToolbarItems.value.has(id);
+}
+/** #708 — Resolve custom user-selected icon (SVG name or emoji glyph) for built-in toolbar buttons. */
+function builtinIconFor(id: ToolbarItemId, fallback: string): string {
+  return settings.toolbarItemIcons?.[id] || fallback;
+}
+function runCustomToolbarCommand(item: { run?: () => void | Promise<void> }) {
+  void item.run?.();
 }
 const dockInTitlebar = computed(
   () =>
     !isTitlebar.value &&
     winTitleBar &&
     settings.toolbarInTitlebar &&
-    !settings.hideMenuBar &&
-    !isNarrow.value &&
-    titlebarSlotReady.value,
+    !isNarrow.value,
 );
 function onOpenCustomizeEvent() {
   customizeOpen.value = true;
@@ -118,7 +149,15 @@ function onToggleInspectorQuick() {
   settings.toggleInspector();
 }
 function onToggleOutlineQuick() {
-  settings.toggleOutline();
+  if (tabs.activeId) {
+    tabs.toggleOutline(tabs.activeId);
+    if (tabs.activeTab?.showOutline) {
+      settings.ensureRightSidebarVisible();
+      settings.setActiveRightTab('outline');
+    }
+  } else {
+    settings.toggleOutline();
+  }
 }
 function onToggleThemeQuick() {
   settings.toggleTheme();
@@ -139,8 +178,10 @@ function isInteractiveTitleBarTarget(el: EventTarget | null): boolean {
     // `[role="tab"]`: 5.0 moved the tab strip into this bar, and a tab is a
     // div — so pressing one started a window drag, the OS kept the mouseup,
     // and the click that switches tabs never fired (Windows VM, 2026-10-08).
-    // The strip's empty space still drags the window.
-    'button, input, select, textarea, a, [role="tab"], [contenteditable="true"], .dropdown__menu, [data-no-drag]',
+    // #788 — Include `.seg`, `.toolbar__actions`, `.dropdown` explicitly so
+    // tapping any 1px gap inside controls on an external Magic Trackpad never
+    // starts an OS window drag.
+    'button, input, select, textarea, a, [role="tab"], [contenteditable="true"], .seg, .toolbar__actions, .dropdown, .dropdown__menu, [data-no-drag]',
   );
 }
 // #630 — On Windows (`winTitleBar`), the dedicated 44px `variant="titlebar"`
@@ -348,10 +389,42 @@ const segModes: Array<{ mode: ViewModeId; label: string }> = [
   { mode: 'preview', label: 'header.segPreview' },
 ];
 const segIndex = computed(() => segModes.findIndex((m) => m.mode === settings.viewMode));
+// #788 — External macOS Magic Trackpad tap-to-click can jitter a few pixels on
+// finger lift inside WKWebView, causing WebKit to drop the synthetic `click`
+// event even though `pointerdown` + `pointerup` fired on the same control.
+// Track compact tap gestures and activate on `pointerup` while deduplicating
+// against the native `click` event.
+let tapPress: { key: string; x: number; y: number } | null = null;
+let lastTapHandledKey = '';
+let lastTapHandledAt = 0;
+function onTapControlDown(key: string, e: PointerEvent) {
+  if (e.button !== 0) return;
+  tapPress = { key, x: e.clientX, y: e.clientY };
+}
+function onTapControlUp(key: string, e: PointerEvent, run: () => void) {
+  if (!tapPress || tapPress.key !== key) return;
+  const dist = Math.hypot(e.clientX - tapPress.x, e.clientY - tapPress.y);
+  tapPress = null;
+  if (dist > 12) return;
+  lastTapHandledKey = key;
+  lastTapHandledAt = Date.now();
+  run();
+}
+function consumeTapDedup(key: string): boolean {
+  if (lastTapHandledKey === key && Date.now() - lastTapHandledAt < 350) {
+    lastTapHandledKey = '';
+    return true;
+  }
+  return false;
+}
 function pickViewMode(mode: ViewModeId) {
   closeAllDropdowns();
   settings.setViewMode(mode);
   track('view_mode', { mode });
+}
+function onSegClick(mode: ViewModeId) {
+  if (consumeTapDedup(`seg:${mode}`)) return;
+  pickViewMode(mode);
 }
 
 const formatItems: Array<{ kind: string; label: string; action: string }> = [
@@ -404,11 +477,17 @@ function keepMenuOnScreen() {
   else if (r.right > window.innerWidth - margin) menuPos.value = { top: pos.top, right: margin };
 }
 
+// #774 — Unique per-instance token so the two Windows Toolbar mounts
+// (`variant="titlebar"` menubar and `variant="header"` More/Export dropdowns) close
+// each other's open menus instead of overlapping on screen.
+const toolbarInstanceId = `toolbar-${props.variant}-${Math.random().toString(36).slice(2, 8)}`;
+
 // Pomodoro popover, opened from the palette. Anchored under the right end of
 // the bar (the popover itself is `position:absolute; left:0` in its anchor).
 const pomoAnchorStyle = ref<Record<string, string | number>>({});
 function openPomodoro() {
   closeAllDropdowns();
+  window.dispatchEvent(new CustomEvent('solomd:close-menus', { detail: { except: toolbarInstanceId } }));
   const r = toolbarRef.value?.getBoundingClientRect();
   const top = r && r.height > 0 ? r.bottom + 4 : 44;
   pomoAnchorStyle.value = {
@@ -518,6 +597,7 @@ function toggleMenubar(name: MenubarName, e: MouseEvent) {
   const wasOpen = menubarOpen.value === name;
   closeAllDropdowns();
   if (wasOpen) return;
+  window.dispatchEvent(new CustomEvent('solomd:close-menus', { detail: { except: toolbarInstanceId } }));
   positionMenuFromButton(e.currentTarget as HTMLElement);
   menubarOpen.value = name;
 }
@@ -688,17 +768,31 @@ const dropdowns: Record<DropdownName, { open: typeof exportOpen; btn: typeof exp
 };
 /** The trigger of the menu that is open now, so Escape can hand focus back. */
 let lastTrigger: HTMLElement | null = null;
+let dropdownOpenedAt = 0;
+const DROPDOWN_OPEN_GUARD_MS = 140;
 function toggleDropdown(name: DropdownName, e?: MouseEvent) {
   const d = dropdowns[name];
   const wasOpen = d.open.value;
   closeAllDropdowns();
   if (wasOpen) return;
+  window.dispatchEvent(new CustomEvent('solomd:close-menus', { detail: { except: toolbarInstanceId } }));
   positionMenuFromButton(d.btn.value, d.align);
   d.open.value = true;
+  dropdownOpenedAt = Date.now();
   lastTrigger = d.btn.value;
   // `detail === 0` — the click came from Enter/Space on the focused trigger,
   // not a mouse: move focus into the menu so the arrow keys work.
   if (e && e.detail === 0) void focusMenuItem('first');
+}
+function onDropdownTriggerClick(name: DropdownName, e: MouseEvent) {
+  if (consumeTapDedup(`dd:${name}`)) return;
+  toggleDropdown(name, e);
+}
+function onBackdropDismiss() {
+  // #788 — Ignore trailing tap-to-click pointer/click events fired within
+  // 140ms of opening so the teleported backdrop never slams a fresh menu shut.
+  if (Date.now() - dropdownOpenedAt < DROPDOWN_OPEN_GUARD_MS) return;
+  closeAllDropdowns();
 }
 function openByKey(name: DropdownName) {
   if (!dropdowns[name].open.value) toggleDropdown(name);
@@ -709,21 +803,40 @@ const anyToolbarMenuOpen = computed(
 );
 let menuHistoryDepth = 0;
 let menuHistoryPopping = false;
+let externalMenuPopBackIgnore = 0;
 watch(anyToolbarMenuOpen, (v, old) => {
   window.dispatchEvent(new CustomEvent('solomd:toolbar-menu-state', { detail: v }));
   if (v && !old) {
-    history.pushState({ solomdMenu: true }, '');
+    history.pushState({ solomdMenu: toolbarInstanceId }, '');
     menuHistoryDepth++;
-  } else if (!v && old && menuHistoryDepth > 0 && !menuHistoryPopping && history.state?.solomdMenu) {
+  } else if (!v && old && menuHistoryDepth > 0 && !menuHistoryPopping) {
     menuHistoryDepth--;
-    menuHistoryPopping = true;
-    window.dispatchEvent(new Event('solomd:menu-history-back'));
-    history.back();
+    // #774 — Only pop history when THIS toolbar instance still owns the top
+    // history entry. Switching directly from `文件` (titlebar) to `...` (header)
+    // leaves the other toolbar's entry on top; calling `history.back()` there
+    // would fire a popstate that immediately slams the newly opened menu shut.
+    if (history.state?.solomdMenu === toolbarInstanceId) {
+      menuHistoryPopping = true;
+      window.dispatchEvent(
+        new CustomEvent('solomd:menu-history-back', { detail: { source: toolbarInstanceId } }),
+      );
+      history.back();
+    }
   }
 });
+function onSiblingMenuHistoryBack(e: Event) {
+  const src = (e as CustomEvent<{ source?: string }>).detail?.source;
+  if (src && src !== toolbarInstanceId) {
+    externalMenuPopBackIgnore++;
+  }
+}
 function onMenuPopState() {
   if (menuHistoryPopping) {
     menuHistoryPopping = false;
+    return;
+  }
+  if (externalMenuPopBackIgnore > 0) {
+    externalMenuPopBackIgnore--;
     return;
   }
   if (menuHistoryDepth > 0) {
@@ -797,6 +910,9 @@ function onOpenPomodoroEvent() {
   openPomodoro();
 }
 function onDocClick(e: MouseEvent) {
+  // #788 — Guard freshly opened dropdowns from trailing synthetic events on
+  // external Magic Trackpad tap-to-click.
+  if (Date.now() - dropdownOpenedAt < DROPDOWN_OPEN_GUARD_MS) return;
   // Menus are teleported to <body>, so `.closest('.dropdown')` from a menu
   // item won't reach the original `.dropdown` wrapper — also check for the
   // menu's own marker class and the Windows `.menubar` triggers.
@@ -815,6 +931,7 @@ function onViewportChange() {
   closeAllDropdowns();
 }
 function onScrollAnywhere(e: Event) {
+  if (Date.now() - dropdownOpenedAt < DROPDOWN_OPEN_GUARD_MS) return;
   // #221(3) — only a scroll that can actually move the anchor buttons (the
   // toolbar's own horizontal overflow scroll (#134), or a document-level
   // scroll) invalidates the teleported menu's position. The capture-phase
@@ -824,25 +941,36 @@ function onScrollAnywhere(e: Event) {
   if (t && t !== document && toolbarRef.value && !toolbarRef.value.contains(t)) return;
   closeAllDropdowns();
 }
+function onGlobalCloseMenus(e: Event) {
+  const except = (e as CustomEvent<{ except?: string }>).detail?.except;
+  if (except !== toolbarInstanceId) closeAllDropdowns();
+}
 onMounted(() => {
   document.addEventListener('click', onDocClick, true);
+  // #741 — Also close open main/dropdown menus on any left or right mousedown
+  // or contextmenu outside the menu so right-clicking closes the main menu first.
+  document.addEventListener('mousedown', onDocClick, true);
+  document.addEventListener('contextmenu', onDocClick, true);
   document.addEventListener('keydown', onEscapeKey, true);
   window.addEventListener('resize', onViewportChange);
   window.addEventListener('scroll', onScrollAnywhere, true);
   window.addEventListener('popstate', onMenuPopState);
+  window.addEventListener('solomd:menu-history-back', onSiblingMenuHistoryBack);
   // Android Back on the phone shell (App.vue) closes an open menu too.
-  window.addEventListener('solomd:close-menus', closeAllDropdowns);
+  window.addEventListener('solomd:close-menus', onGlobalCloseMenus);
   // Two Toolbars exist on Windows; only the header answers these.
   if (isTitlebar.value) return;
-  titlebarSlotReady.value = !!document.getElementById('titlebar-toolbar-slot');
   window.addEventListener('solomd:open-pomodoro', onOpenPomodoroEvent);
   window.addEventListener('solomd:toolbar-ai-rewrite', onAIRewrite);
   window.addEventListener('solomd:open-toolbar-customize', onOpenCustomizeEvent);
 });
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', onMenuPopState);
-  window.removeEventListener('solomd:close-menus', closeAllDropdowns);
+  window.removeEventListener('solomd:menu-history-back', onSiblingMenuHistoryBack);
+  window.removeEventListener('solomd:close-menus', onGlobalCloseMenus);
   document.removeEventListener('click', onDocClick, true);
+  document.removeEventListener('mousedown', onDocClick, true);
+  document.removeEventListener('contextmenu', onDocClick, true);
   document.removeEventListener('keydown', onEscapeKey, true);
   window.removeEventListener('resize', onViewportChange);
   window.removeEventListener('scroll', onScrollAnywhere, true);
@@ -862,7 +990,7 @@ onBeforeUnmount(() => {
     @dblclick="onTitleBarDblClick"
   >
     <span class="titlebar__icon" aria-hidden="true"><BrandMark :size="18" /></span>
-    <nav v-if="!settings.hideMenuBar" class="menubar" data-no-drag :aria-label="t('menubar.file')">
+    <nav v-if="!settings.hideMenuBar && !isNarrow" class="menubar" data-no-drag :aria-label="t('menubar.file')">
       <button
         v-for="m in menubarTree"
         :key="m.id"
@@ -1014,18 +1142,19 @@ onBeforeUnmount(() => {
       >{{ activeTabDisplayTitle }}</span>
     </div>
 
-    <Teleport to="#titlebar-toolbar-slot" :disabled="!dockInTitlebar">
+    <Teleport to="#titlebar-toolbar-slot" :disabled="!dockInTitlebar" defer>
       <div
         v-if="!settings.toolbarHidden"
         class="toolbar__dock-wrap"
         :class="{
           'toolbar__dock-wrap--in-titlebar': dockInTitlebar,
+          'toolbar__dock-wrap--with-divider': dockInTitlebar && !settings.hideMenuBar && !isNarrow,
           'toolbar--with-labels': settings.toolbarShowLabels && !isNarrow && !dockInTitlebar,
         }"
         data-no-drag
       >
         <div
-          v-if="isMarkdown && hasToolbarItem('viewMode') && !isNarrow"
+          v-if="canPreview && hasToolbarItem('viewMode') && !isNarrow"
           class="seg"
           :class="{ 'seg--none': segIndex < 0 }"
           role="radiogroup"
@@ -1040,13 +1169,16 @@ onBeforeUnmount(() => {
             :class="{ 'is-on': settings.viewMode === m.mode }"
             role="radio"
             :aria-checked="settings.viewMode === m.mode"
-            @click="pickViewMode(m.mode)"
+            @pointerdown="onTapControlDown(`seg:${m.mode}`, $event)"
+            @pointerup="onTapControlUp(`seg:${m.mode}`, $event, () => pickViewMode(m.mode))"
+            @pointercancel="tapPress = null"
+            @click="onSegClick(m.mode)"
           >{{ t(m.label) }}</button>
         </div>
 
         <div class="toolbar__actions">
           <button
-            v-if="isNarrow && isMarkdown"
+            v-if="isNarrow && canPreview"
             class="icon-btn"
             :class="{ active: settings.viewMode === 'preview' }"
             :title="settings.viewMode === 'preview' ? t('header.segLive') : t('header.segPreview')"
@@ -1056,7 +1188,7 @@ onBeforeUnmount(() => {
             <Icon :name="settings.viewMode === 'preview' ? 'pencil' : 'eye'" />
           </button>
 
-          <!-- #622 — Optional customizable quick buttons -->
+          <!-- #622 / #708 — Optional customizable quick buttons (all honor custom icons) -->
           <button
             v-if="!isNarrow && hasToolbarItem('newFile')"
             class="icon-btn"
@@ -1064,7 +1196,8 @@ onBeforeUnmount(() => {
             :title="t('toolbarCustom.item.newFile')"
             :aria-label="t('toolbarCustom.item.newFile')"
           >
-            <Icon name="plus" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('newFile', 'plus'))" class="icon-btn__glyph">{{ builtinIconFor('newFile', 'plus') }}</span>
+            <Icon v-else :name="builtinIconFor('newFile', 'plus')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('save')"
@@ -1073,26 +1206,30 @@ onBeforeUnmount(() => {
             :title="t('toolbarCustom.item.save')"
             :aria-label="t('toolbarCustom.item.save')"
           >
-            <Icon name="save" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('save', 'save'))" class="icon-btn__glyph">{{ builtinIconFor('save', 'save') }}</span>
+            <Icon v-else :name="builtinIconFor('save', 'save')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('outline')"
             class="icon-btn"
-            :class="{ active: settings.showOutline }"
+            :class="{ active: !!tabs.activeTab?.showOutline && !settings.rightSidebarHidden }"
             @click="onToggleOutlineQuick"
             :title="t('toolbarCustom.item.outline')"
             :aria-label="t('toolbarCustom.item.outline')"
           >
-            <Icon name="list" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('outline', 'list'))" class="icon-btn__glyph">{{ builtinIconFor('outline', 'list') }}</span>
+            <Icon v-else :name="builtinIconFor('outline', 'list')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('inspector')"
             class="icon-btn"
+            :class="{ active: settings.showInspector && !settings.rightSidebarHidden }"
             @click="onToggleInspectorQuick"
             :title="t('toolbarCustom.item.inspector')"
             :aria-label="t('toolbarCustom.item.inspector')"
           >
-            <Icon name="info" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('inspector', 'info'))" class="icon-btn__glyph">{{ builtinIconFor('inspector', 'info') }}</span>
+            <Icon v-else :name="builtinIconFor('inspector', 'info')" />
           </button>
           <button
             v-if="!isNarrow && isMarkdown && hasToolbarItem('insertFrontmatter')"
@@ -1101,17 +1238,19 @@ onBeforeUnmount(() => {
             :title="t('toolbarCustom.item.insertFrontmatter')"
             :aria-label="t('toolbarCustom.item.insertFrontmatter')"
           >
-            <Icon name="code" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('insertFrontmatter', 'code'))" class="icon-btn__glyph">{{ builtinIconFor('insertFrontmatter', 'code') }}</span>
+            <Icon v-else :name="builtinIconFor('insertFrontmatter', 'code')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('formatBar')"
             class="icon-btn"
-            :class="{ active: settings.formatBar }"
+            :class="{ active: settings.formatBar || settings.showFormattingBar }"
             @click="settings.toggleFormatBar()"
             :title="t('toolbarCustom.item.formatBar')"
             :aria-label="t('toolbarCustom.item.formatBar')"
           >
-            <Icon name="type" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('formatBar', 'type'))" class="icon-btn__glyph">{{ builtinIconFor('formatBar', 'type') }}</span>
+            <Icon v-else :name="builtinIconFor('formatBar', 'type')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('focusMode')"
@@ -1121,7 +1260,8 @@ onBeforeUnmount(() => {
             :title="t('toolbarCustom.item.focusMode')"
             :aria-label="t('toolbarCustom.item.focusMode')"
           >
-            <Icon name="maximize" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('focusMode', 'maximize'))" class="icon-btn__glyph">{{ builtinIconFor('focusMode', 'maximize') }}</span>
+            <Icon v-else :name="builtinIconFor('focusMode', 'maximize')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('theme')"
@@ -1130,7 +1270,8 @@ onBeforeUnmount(() => {
             :title="t('toolbarCustom.item.theme')"
             :aria-label="t('toolbarCustom.item.theme')"
           >
-            <Icon :name="settings.theme === 'dark' ? 'sun' : 'moon'" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('theme', themeFamily(settings.theme) === 'dark' ? 'sun' : 'moon'))" class="icon-btn__glyph">{{ builtinIconFor('theme', themeFamily(settings.theme) === 'dark' ? 'sun' : 'moon') }}</span>
+            <Icon v-else :name="builtinIconFor('theme', themeFamily(settings.theme) === 'dark' ? 'sun' : 'moon')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('gitAdd') && gitQuick.isGitRepo.value"
@@ -1140,7 +1281,8 @@ onBeforeUnmount(() => {
             :title="t('gitQuick.addTitle')"
             :aria-label="t('gitQuick.addTitle')"
           >
-            <Icon name="plus" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('gitAdd', 'plus'))" class="icon-btn__glyph">{{ builtinIconFor('gitAdd', 'plus') }}</span>
+            <Icon v-else :name="builtinIconFor('gitAdd', 'plus')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('gitPull') && gitQuick.isGitRepo.value"
@@ -1150,7 +1292,8 @@ onBeforeUnmount(() => {
             :title="t('gitQuick.pullTitle')"
             :aria-label="t('gitQuick.pullTitle')"
           >
-            <Icon name="download" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('gitPull', 'download'))" class="icon-btn__glyph">{{ builtinIconFor('gitPull', 'download') }}</span>
+            <Icon v-else :name="builtinIconFor('gitPull', 'download')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('gitPush') && gitQuick.isGitRepo.value"
@@ -1160,7 +1303,8 @@ onBeforeUnmount(() => {
             :title="t('gitQuick.pushTitle')"
             :aria-label="t('gitQuick.pushTitle')"
           >
-            <Icon name="upload" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('gitPush', 'upload'))" class="icon-btn__glyph">{{ builtinIconFor('gitPush', 'upload') }}</span>
+            <Icon v-else :name="builtinIconFor('gitPush', 'upload')" />
           </button>
           <button
             v-if="!isNarrow && hasToolbarItem('settings')"
@@ -1169,7 +1313,8 @@ onBeforeUnmount(() => {
             :title="t('toolbarCustom.item.settings')"
             :aria-label="t('toolbarCustom.item.settings')"
           >
-            <Icon name="settings" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('settings', 'settings'))" class="icon-btn__glyph">{{ builtinIconFor('settings', 'settings') }}</span>
+            <Icon v-else :name="builtinIconFor('settings', 'settings')" />
           </button>
 
           <button
@@ -1179,7 +1324,8 @@ onBeforeUnmount(() => {
             :title="tip('toolbar.searchTooltip', 'search.global')"
             :aria-label="t('toolbar.searchTooltip')"
           >
-            <Icon name="search" />
+            <span v-if="isCustomGlyphIcon(builtinIconFor('search', 'search'))" class="icon-btn__glyph">{{ builtinIconFor('search', 'search') }}</span>
+            <Icon v-else :name="builtinIconFor('search', 'search')" />
             <span v-if="settings.toolbarShowLabels && !dockInTitlebar" class="icon-btn__label">{{ settings.language === 'zh' ? '搜索' : 'Search' }}</span>
           </button>
 
@@ -1190,21 +1336,25 @@ onBeforeUnmount(() => {
           aria-haspopup="menu"
           :aria-expanded="exportOpen"
           :class="{ active: exportOpen }"
-          @click="toggleDropdown('export', $event)"
+          @pointerdown="onTapControlDown('dd:export', $event)"
+          @pointerup="onTapControlUp('dd:export', $event, () => toggleDropdown('export'))"
+          @pointercancel="tapPress = null"
+          @click="onDropdownTriggerClick('export', $event)"
           @keydown.down.prevent="openByKey('export')"
           :title="t('toolbar.exportTooltip')"
           :aria-label="t('toolbar.exportTooltip')"
         >
-          <Icon name="share" />
-          <span v-if="settings.toolbarShowLabels && !isNarrow" class="icon-btn__label">{{ settings.language === 'zh' ? '导出' : 'Export' }}</span>
+          <span v-if="isCustomGlyphIcon(builtinIconFor('export', 'share'))" class="icon-btn__glyph">{{ builtinIconFor('export', 'share') }}</span>
+          <Icon v-else :name="builtinIconFor('export', 'share')" />
+          <span v-if="settings.toolbarShowLabels && !isNarrow && !dockInTitlebar" class="icon-btn__label">{{ settings.language === 'zh' ? '导出' : 'Export' }}</span>
         </button>
         <Teleport to="body">
           <div
             v-if="exportOpen"
             class="dropdown__backdrop"
             aria-hidden="true"
-            @pointerdown.stop.prevent="closeAllDropdowns"
-            @click.stop.prevent="closeAllDropdowns"
+            @pointerdown.stop.prevent="onBackdropDismiss"
+            @click.stop.prevent="onBackdropDismiss"
           ></div>
           <div v-if="exportOpen" class="dropdown__menu" role="menu" data-tb-menu :style="floatStyle" @keydown="onMenuKeydown" @click="onDropdownMenuClick">
             <button class="dropdown__item dropdown__item--single" role="menuitem" tabindex="-1" @mousedown.prevent="act(() => exporter.exportHtml())">
@@ -1269,6 +1419,21 @@ onBeforeUnmount(() => {
         </Teleport>
       </div>
 
+      <!-- #665 — User-added arbitrary command palette actions -->
+      <button
+        v-for="item in customCommandItems"
+        v-show="!isNarrow"
+        :key="item.id"
+        class="icon-btn"
+        @click="runCustomToolbarCommand(item)"
+        :title="item.label"
+        :aria-label="item.label"
+      >
+        <span v-if="isCustomGlyphIcon(item.icon)" class="icon-btn__glyph">{{ item.icon }}</span>
+        <Icon v-else :name="item.icon" />
+        <span v-if="settings.toolbarShowLabels && !dockInTitlebar" class="icon-btn__label">{{ item.label }}</span>
+      </button>
+
       <button
         v-if="!isNarrow && hasToolbarItem('rightSidebar')"
         class="icon-btn"
@@ -1278,7 +1443,8 @@ onBeforeUnmount(() => {
         :aria-label="t('toolbar.rightSidebarTooltip')"
         :aria-pressed="!settings.rightSidebarHidden"
       >
-        <Icon name="sidebar-right" />
+        <span v-if="isCustomGlyphIcon(builtinIconFor('rightSidebar', 'sidebar-right'))" class="icon-btn__glyph">{{ builtinIconFor('rightSidebar', 'sidebar-right') }}</span>
+        <Icon v-else :name="builtinIconFor('rightSidebar', 'sidebar-right')" />
         <span v-if="settings.toolbarShowLabels && !dockInTitlebar" class="icon-btn__label">{{ settings.language === 'zh' ? '侧栏' : 'Sidebar' }}</span>
       </button>
 
@@ -1289,21 +1455,25 @@ onBeforeUnmount(() => {
           aria-haspopup="menu"
           :aria-expanded="moreOpen"
           :class="{ active: moreOpen }"
-          @click="toggleDropdown('more', $event)"
+          @pointerdown="onTapControlDown('dd:more', $event)"
+          @pointerup="onTapControlUp('dd:more', $event, () => toggleDropdown('more'))"
+          @pointercancel="tapPress = null"
+          @click="onDropdownTriggerClick('more', $event)"
           @keydown.down.prevent="openByKey('more')"
           :title="t('header.more')"
           :aria-label="t('header.more')"
         >
-          <Icon name="more" />
-          <span v-if="settings.toolbarShowLabels && !isNarrow" class="icon-btn__label">{{ settings.language === 'zh' ? '更多' : 'More' }}</span>
+          <span v-if="isCustomGlyphIcon(builtinIconFor('more', 'more'))" class="icon-btn__glyph">{{ builtinIconFor('more', 'more') }}</span>
+          <Icon v-else :name="builtinIconFor('more', 'more')" />
+          <span v-if="settings.toolbarShowLabels && !isNarrow && !dockInTitlebar" class="icon-btn__label">{{ settings.language === 'zh' ? '更多' : 'More' }}</span>
         </button>
         <Teleport to="body">
           <div
             v-if="moreOpen"
             class="dropdown__backdrop"
             aria-hidden="true"
-            @pointerdown.stop.prevent="closeAllDropdowns"
-            @click.stop.prevent="closeAllDropdowns"
+            @pointerdown.stop.prevent="onBackdropDismiss"
+            @click.stop.prevent="onBackdropDismiss"
           ></div>
           <div
             v-if="moreOpen"
@@ -1643,10 +1813,10 @@ onBeforeUnmount(() => {
   user-select: none;
   -webkit-user-select: none;
 }
-/* Sidebar hidden on macOS: the traffic lights now float over the header's
-   left end (they sit at x≈20…72 in the 52px line). */
+/* Match the gap from the native window controls to the sidebar button
+   with the gap from the button to the tab strip (6px gap + 2px margin). */
 .toolbar--mac.toolbar--lead {
-  padding-left: 80px;
+  padding-left: calc(var(--mac-window-controls-right, 80px) / var(--mac-titlebar-zoom, 1) + var(--sp-2));
 }
 .toolbar--minimal .toolbar__tabs {
   justify-content: center;
@@ -1865,6 +2035,8 @@ onBeforeUnmount(() => {
   padding: 0 12px;
   border: 0;
   background: transparent;
+  user-select: none;
+  -webkit-user-drag: none;
   font: inherit;
   font-size: 12px;
   font-weight: 450;
@@ -1897,6 +2069,7 @@ onBeforeUnmount(() => {
   gap: 0;
   background: var(--bg-sidebar);
   z-index: 30;
+  overflow: hidden;
 }
 .titlebar__icon {
   width: 44px;
@@ -1909,7 +2082,9 @@ onBeforeUnmount(() => {
 .titlebar__toolbar-slot {
   display: inline-flex;
   align-items: center;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
   margin-left: 6px;
 }
 .toolbar__dock-wrap {
@@ -1920,11 +2095,13 @@ onBeforeUnmount(() => {
 }
 .toolbar__dock-wrap--in-titlebar {
   gap: 4px;
+}
+.toolbar__dock-wrap--with-divider {
   padding-left: 8px;
   border-left: 1px solid var(--hairline);
 }
 .toolbar__dock-wrap--in-titlebar :deep(.seg) {
-  height: 26px;
+  height: 28px;
 }
 .toolbar__dock-wrap--in-titlebar :deep(.seg__btn) {
   height: 22px;
@@ -1950,6 +2127,9 @@ onBeforeUnmount(() => {
 .menubar {
   display: flex;
   align-items: center;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
   position: relative;
   z-index: 1;
 }
@@ -1971,6 +2151,7 @@ onBeforeUnmount(() => {
 }
 .win-controls {
   display: flex;
+  flex-shrink: 0;
   margin-left: auto;
   height: 100%;
   position: relative;
@@ -2166,5 +2347,14 @@ onBeforeUnmount(() => {
   color: var(--text-3);
   font-size: 12px;
   text-align: center;
+}
+.icon-btn__glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  font-size: 14px;
+  line-height: 1;
 }
 </style>

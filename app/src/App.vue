@@ -2,6 +2,7 @@
 import { onMounted, onBeforeUnmount, ref, watch, watchEffect, computed, provide, nextTick, defineAsyncComponent } from 'vue';
 import { useLazyComponent } from './composables/useLazyComponent';
 import { macTitleBar, winTitleBar } from './lib/chrome';
+import { appendLocalLog } from './lib/app-log';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -15,6 +16,7 @@ import { openNewWindow } from './lib/new-window';
 import { ensureSpellDict } from './lib/spell-suggest';
 import { buildInsertTableSnippet } from './lib/table-cell-edit';
 import { getActiveTableCellSession } from './lib/cm-live-blocks';
+import { clampContextMenuPosition } from './lib/context-menu-position';
 import Toolbar from './components/Toolbar.vue';
 import TelemetryBanner from './components/TelemetryBanner.vue';
 import TileRoot from './components/TileRoot.vue';
@@ -25,6 +27,7 @@ const NeighborhoodPanel = defineAsyncComponent(() => import('./components/Neighb
 const RelationshipsPanel = defineAsyncComponent(() => import('./components/RelationshipsPanel.vue'));
 const TagsPanel = defineAsyncComponent(() => import('./components/TagsPanel.vue'));
 const TasksPanel = defineAsyncComponent(() => import('./components/TasksPanel.vue'));
+const SnippetsPanel = defineAsyncComponent(() => import('./components/SnippetsPanel.vue'));
 const TableEditor = defineAsyncComponent(() => import('./components/TableEditor.vue'));
 const FormulaEditor = defineAsyncComponent(() => import('./components/FormulaEditor.vue'));
 const TypesPanel = defineAsyncComponent(() => import('./components/TypesPanel.vue'));
@@ -32,11 +35,17 @@ const HistoryPanel = defineAsyncComponent(() => import('./components/HistoryPane
 const PropertiesInspector = defineAsyncComponent(() => import('./components/PropertiesInspector.vue'));
 const AgentPanel = defineAsyncComponent(() => import('./components/AgentPanel.vue'));
 import RsSplitter from './components/RsSplitter.vue';
+import RsIcon from './components/Icons.vue';
+const SyncConflictModal = defineAsyncComponent(() => import('./components/SyncConflictModal.vue'));
+import SyncConflictGuardModal from './components/SyncConflictGuardModal.vue';
+import { isAbsoluteLocalPath, parseWikilinkTarget } from './lib/obsidian-wikilinks';
+const UnusedAssetsModal = defineAsyncComponent(() => import('./components/UnusedAssetsModal.vue'));
 import { useAutoCommit } from './composables/useAutoCommit';
 import { useGithubSync } from './composables/useGithubSync';
 import { useSessionRestore } from './composables/useSessionRestore';
 import SessionRestoreDialog from './components/SessionRestoreDialog.vue';
 import WhiteboardOverlay from './components/WhiteboardOverlay.vue';
+import ExcalidrawOverlay from './components/ExcalidrawOverlay.vue';
 import AIRewriteOverlay from './components/AIRewriteOverlay.vue';
 const BasesView = defineAsyncComponent(() => import('./components/BasesView.vue'));
 import { BASES_OPEN_EVENT, BASES_CLOSE_EVENT } from './composables/useBasesView';
@@ -79,6 +88,7 @@ import { themeFamily } from './lib/themes';
 import type { Theme, ViewMode } from './types';
 import { useAppMenu } from './composables/useAppMenu';
 import { useUpdateCheck } from './composables/useUpdateCheck';
+import { consumeUpgradeRestorePending } from './lib/upgrade-restore';
 import { useCommands } from './composables/useCommands';
 import { useI18n } from './i18n';
 import { quickCaptureError } from './lib/quick-capture-status';
@@ -217,7 +227,7 @@ function onOpenInsertTableDialog() {
 const customExportDialogOpen = ref(false);
 const customExportPreset = ref<{
   scope?: 'current' | 'folder';
-  format?: 'pdf' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack';
+  format?: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
 } | null>(null);
 function onOpenCustomExportDialog(e?: Event) {
   const detail = (e as CustomEvent | undefined)?.detail;
@@ -239,7 +249,8 @@ function onInsertTableConfirm(rows: number, cols: number, align: 'left' | 'cente
 // (e.g. the AI button → `integrations`), set this before opening; the
 // SettingsPanel watches it and switches activeCategory accordingly.
 const settingsInitialSection = ref<string | null>(null);
-function openSettingsAt(section: string | null = null) {
+const settingsInitialSyncBranch = ref<string | null>(null);
+function openSettingsAt(section: string | null = null, syncBranch: string | null = null) {
   // Every "AI isn't set up yet" path (toolbar AI, rewrite overlay, agent
   // panel) lands here with `integrations`. Until the wizard has been seen,
   // that first reach for AI gets the guided setup instead of a settings page.
@@ -248,6 +259,7 @@ function openSettingsAt(section: string | null = null) {
     return;
   }
   settingsInitialSection.value = section;
+  settingsInitialSyncBranch.value = syncBranch;
   settingsOpen.value = true;
 }
 const helpOpen = ref(false);
@@ -268,9 +280,35 @@ const searchPrefill = ref<string | undefined>(undefined);
 // visible pane auto-hides the whole sidebar (snapshotting the layout for
 // restore on next open); toggling one on while hidden brings it back.
 const sidebarCtx = ref<{ x: number; y: number } | null>(null);
+const sidebarCtxEl = ref<HTMLElement | null>(null);
 function openSidebarCtx(e: MouseEvent) {
   e.preventDefault();
-  sidebarCtx.value = { x: e.clientX, y: e.clientY };
+  window.dispatchEvent(new CustomEvent('solomd:close-menus', { detail: { except: 'sidebar-ctx' } }));
+  const rawX = e.clientX;
+  const rawY = e.clientY;
+  // #738 — Initial conservative estimate so the menu never flashes off-screen on
+  // the right sidebar rail, then refine with its exact measured bounding box.
+  sidebarCtx.value = clampContextMenuPosition(
+    rawX,
+    rawY,
+    200,
+    360,
+    window.innerWidth,
+    window.innerHeight,
+  );
+  void nextTick(() => {
+    const el = sidebarCtxEl.value;
+    if (!el || !sidebarCtx.value) return;
+    const r = el.getBoundingClientRect();
+    sidebarCtx.value = clampContextMenuPosition(
+      rawX,
+      rawY,
+      r.width,
+      r.height,
+      window.innerWidth,
+      window.innerHeight,
+    );
+  });
 }
 function closeSidebarCtx() { sidebarCtx.value = null; }
 
@@ -280,10 +318,14 @@ function rsPaneSnapshot() {
     showRelationships: settings.showRelationships,
     showTagsPanel: settings.showTagsPanel,
     showTasksPanel: settings.showTasksPanel,
+    showSnippetsPanel: settings.showSnippetsPanel,
     showNeighborhood: settings.showNeighborhood,
     showTypesPanel: settings.showTypesPanel,
     showHistoryPanel: settings.showHistoryPanel,
+    showInspector: settings.showInspector,
     showAgentPanel: settings.showAgentPanel,
+    tasks: settings.showTasksPanel,
+    inspector: settings.showInspector,
   };
 }
 /** Run a pane toggle and reconcile sidebar visibility: hide it if the
@@ -298,9 +340,11 @@ function ctxToggle(toggleFn: () => void) {
     !settings.showRelationships &&
     !settings.showTagsPanel &&
     !settings.showTasksPanel &&
+    !settings.showSnippetsPanel &&
     !showNeighborhoodPane.value &&
     !settings.showTypesPanel &&
-    !settings.showHistoryPanel &&
+    !showHistoryPane.value &&
+    !settings.showInspector &&
     (IS_APP_STORE_BUILD || !settings.showAgentPanel);
   if (noPanesVisible) {
     settings.hideRightSidebarFromPane(before);
@@ -322,9 +366,32 @@ function ctxToggle(toggleFn: () => void) {
  * this because they were already routed through `ctxToggle`, which un-hides the
  * strip when a toggle turns a pane on.
  */
+function closeGlobalSearch() {
+  searchPrefill.value = undefined;
+  ctxToggle(() => {
+    searchOpen.value = false;
+  });
+}
+
 function toggleGlobalSearch() {
+  // #656 — Opening search directly from the toolbar/shortcut should start fresh,
+  // never resurrecting a stale tag filter from an earlier click.
+  searchPrefill.value = undefined;
+  if (
+    searchOpen.value &&
+    settings.rightSidebarLayout === 'tabs' &&
+    effectiveRightTab.value !== 'search'
+  ) {
+    settings.setActiveRightTab('search');
+    settings.ensureRightSidebarVisible();
+    closeSidebarCtx();
+    return;
+  }
   ctxToggle(() => {
     searchOpen.value = !searchOpen.value;
+    if (searchOpen.value) {
+      settings.setActiveRightTab('search');
+    }
   });
 }
 
@@ -332,6 +399,18 @@ function toggleGlobalSearch() {
 function openGlobalSearchPane() {
   ctxToggle(() => {
     searchOpen.value = true;
+    settings.setActiveRightTab('search');
+  });
+}
+
+/** #868 — Show and focus the right-sidebar Search Panel (used by Ctrl+Shift+F,
+ *  menu "Search in Folder", and command palette so search entry points converge
+ *  on the persistent right-sidebar panel rather than popping up a modal). */
+function openAndFocusGlobalSearchPane() {
+  searchPrefill.value = undefined;
+  openGlobalSearchPane();
+  void nextTick(() => {
+    window.dispatchEvent(new CustomEvent('solomd:focus-global-search'));
   });
 }
 
@@ -452,8 +531,8 @@ const shortcuts = useShortcuts({
   openPalette: () => (paletteOpen.value = true),
   openSettings: () => (settingsOpen.value = true),
   openHelp: () => openHelpAt('syntax'),
-  openGlobalSearch: () => toggleGlobalSearch(),
-  openRagSearch: () => (ragSearchOpen.value = true),
+  openGlobalSearch: () => openAndFocusGlobalSearchPane(),
+  openRagSearch: () => openAndFocusGlobalSearchPane(),
   openQuickSwitcher: () => (quickSwitcherOpen.value = true),
   openCjkProofread: () => (cjkProofreadOpen.value = true),
 });
@@ -477,6 +556,9 @@ let wheelZoomAccum = 0;
 function onWheelZoom(e: WheelEvent): void {
   if (!(e.ctrlKey || e.metaKey)) return;
   if (!settings.wheelZoomEnabled) return; // #215 — gesture switched off entirely
+  if ((e.target as Element | null)?.closest?.('.wb-overlay, .excalidraw-overlay, .excalidraw-file-view, .cm-live-block--tldraw')) {
+    return;
+  }
   e.preventDefault();
   if (e.deltaY === 0) return;
 
@@ -526,7 +608,6 @@ function onEsc(e: KeyboardEvent) {
   else if (cjkProofreadOpen.value) cjkProofreadOpen.value = false;
   else if (ragSearchOpen.value) ragSearchOpen.value = false;
   else if (fileChangedOpen.value) fileChangedOpen.value = false;
-  else if (searchOpen.value) searchOpen.value = false;
   else if (helpOpen.value) helpOpen.value = false;
   else if (quickSwitcherOpen.value) quickSwitcherOpen.value = false;
   else if (paletteOpen.value) paletteOpen.value = false;
@@ -700,12 +781,24 @@ watchEffect(() => {
 // stays as the browser-mode fallback where getCurrentWebview() throws.
 watchEffect(() => {
   const z = settings.globalZoom || 1;
+  if (macTitleBar) {
+    document.documentElement.style.setProperty('--mac-titlebar-zoom', String(z));
+  }
   try {
     const webview = getCurrentWebview();
     void webview
       .setZoom(z)
       .then(() => {
         (document.documentElement.style as any).zoom = '';
+        if (macTitleBar) {
+          void invoke<number | null>('sync_macos_titlebar')
+            .then((rightEdge) => {
+              if (rightEdge != null) {
+                document.documentElement.style.setProperty('--mac-window-controls-right', `${rightEdge}px`);
+              }
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
         (document.documentElement.style as any).zoom = String(z);
@@ -746,6 +839,22 @@ watchEffect(() => {
   document.documentElement.style.setProperty(
     '--paragraph-spacing',
     `${settings.paragraphSpacing ?? 0.9}em`,
+  );
+  // #684 — Unified alignment CSS variables for images, diagrams, and display math
+  // across Live Edit, Preview, and Reading modes.
+  const ma = settings.editorMediaAlign || 'left';
+  document.documentElement.style.setProperty('--media-align', ma);
+  document.documentElement.style.setProperty(
+    '--media-justify',
+    ma === 'center' ? 'center' : ma === 'right' ? 'flex-end' : 'flex-start',
+  );
+  document.documentElement.style.setProperty(
+    '--media-margin-left',
+    ma === 'left' ? '0' : 'auto',
+  );
+  document.documentElement.style.setProperty(
+    '--media-margin-right',
+    ma === 'right' ? '0' : 'auto',
   );
 });
 
@@ -837,7 +946,7 @@ watchEffect(() => {
   const customCodeBg = (dark ? settings.customCodeBgDark : settings.customCodeBgLight)?.trim() || '';
   const customQuoteBg = (dark ? settings.customQuoteBgDark : settings.customQuoteBgLight)?.trim() || '';
   const rootStyle = document.documentElement.style;
-  if (customBg && !settings.customCssPath) {
+  if (customBg) {
     rootStyle.setProperty('--bg', customBg);
     rootStyle.setProperty('--custom-bg', customBg);
     rootStyle.setProperty('--bg-elev', `color-mix(in srgb, ${customBg} 94%, ${dark ? '#ffffff' : '#000000'})`);
@@ -848,7 +957,7 @@ watchEffect(() => {
     rootStyle.removeProperty('--bg-elev');
     rootStyle.removeProperty('--bg-sidebar');
   }
-  if (customText && !settings.customCssPath) {
+  if (customText) {
     rootStyle.setProperty('--text', customText);
     rootStyle.setProperty('--custom-text', customText);
   } else {
@@ -869,15 +978,46 @@ watchEffect(() => {
     rootStyle.removeProperty('--custom-active-line');
     rootStyle.removeProperty('--active-line-bg');
   }
-  if (customCodeBg && !settings.customCssPath) {
+  if (customCodeBg) {
     rootStyle.setProperty('--md-code-bg', customCodeBg);
   } else {
     rootStyle.removeProperty('--md-code-bg');
   }
-  if (customQuoteBg && !settings.customCssPath) {
+  if (customQuoteBg) {
     rootStyle.setProperty('--md-quote-bg', customQuoteBg);
   } else {
     rootStyle.removeProperty('--md-quote-bg');
+  }
+  // Ensure explicit UI color picker choices win even if a custom CSS file
+  // hard-coded `blockquote { background: ... }` or `pre { background: ... }`
+  // instead of reading `--md-quote-bg` / `--md-code-bg`.
+  if (typeof document !== 'undefined') {
+    const OVERRIDE_STYLE_ID = 'solomd-ui-color-overrides';
+    const rules: string[] = [];
+    if (customQuoteBg) {
+      rules.push(
+        `.cm-editor .cm-md-quote-line:not(.cm-md-callout-line), .md-preview blockquote:not(.md-callout), .plain-block--quote { background-color: ${customQuoteBg} !important; background: ${customQuoteBg} !important; }`,
+      );
+    }
+    if (customCodeBg) {
+      rules.push(
+        `.cm-editor .cm-md-fenced-line, .md-preview pre, .plain-block--code { background-color: ${customCodeBg} !important; background: ${customCodeBg} !important; }`,
+      );
+    }
+    let overrideEl = document.getElementById(OVERRIDE_STYLE_ID) as HTMLStyleElement | null;
+    if (rules.length > 0) {
+      if (!overrideEl) {
+        overrideEl = document.createElement('style');
+        overrideEl.id = OVERRIDE_STYLE_ID;
+      }
+      overrideEl.textContent = rules.join('\n');
+      // Keep appended last in <head> so it stays after #solomd-custom-theme
+      if (document.head.lastElementChild !== overrideEl) {
+        document.head.appendChild(overrideEl);
+      }
+    } else if (overrideEl) {
+      overrideEl.remove();
+    }
   }
   if (isIOS()) {
     invoke('ios_set_appearance', { dark }).catch(() => {});
@@ -927,6 +1067,35 @@ watchEffect(() => {
   void import('./lib/user-plugins').then(({ syncWorkspacePlugins }) => {
     syncWorkspacePlugins(folder).catch(() => {});
   });
+});
+
+// #850 — tidy legacy flat daily notes into the year/month folders the
+// configured format asks for, once per workspace AFTER the initial startup
+// cloud sync pull settles so we never race a live cloud pull and re-download
+// moved-away flat files back into `Daily/`.
+const dailyNotesOrganized = new Set<string>();
+watchEffect(() => {
+  const folder = workspace.currentFolder;
+  if (!folder || !settings.dailyNotesEnabled) return;
+  if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
+  if (dailyNotesOrganized.has(folder)) return;
+  dailyNotesOrganized.add(folder);
+
+  let ran = false;
+  const runTidy = () => {
+    if (ran) return;
+    ran = true;
+    window.removeEventListener('solomd:startup-sync-settled', onSettled);
+    clearTimeout(fallbackTimer);
+    if (workspace.currentFolder !== folder || !settings.dailyNotesEnabled) return;
+    void import('./composables/useDailyNotes').then(({ useDailyNotes }) => {
+      useDailyNotes().organizeDailyNotes().catch(() => {});
+    });
+  };
+  const onSettled = () => runTidy();
+  window.addEventListener('solomd:startup-sync-settled', onSettled);
+  // Fallback if startup pull didn't run or is taking long on offline network.
+  const fallbackTimer = setTimeout(runTidy, 8000);
 });
 
 // v2.4: push the active folder into the capture endpoint's view of the
@@ -1037,8 +1206,10 @@ watch(
 function onOpenHelpEvent() {
   openHelpAt('syntax');
 }
-function onOpenSearchEvent() {
-  toggleGlobalSearch();
+function onOpenSearchEvent(e?: Event) {
+  const showOnly = Boolean((e as CustomEvent | undefined)?.detail?.showOnly);
+  if (showOnly) openAndFocusGlobalSearchPane();
+  else toggleGlobalSearch();
 }
 function onOpenCjkProofreadEvent() {
   cjkProofreadOpen.value = true;
@@ -1065,6 +1236,8 @@ function onFilterTag(tag: string) {
 let unlistenOpened: UnlistenFn | null = null;
 let unlistenMenu: UnlistenFn | null = null;
 let unlistenWindowDestroyed: UnlistenFn | null = null;
+let unlistenCloseRequested: UnlistenFn | null = null;
+let unlistenDragDrop: UnlistenFn | null = null;
 
 async function openExternalFile() {
   const filePath = tabs.activeTab?.filePath;
@@ -1214,6 +1387,28 @@ function dispatchMenuAction(id: string) {
     case 'help.cli':
       openHelpAt('cli');
       return;
+    case 'help.openLogDir':
+      void invoke<string>('sync_get_log_dir')
+        .then((dir) => openPath(dir))
+        .catch((e) =>
+          void import('./stores/toasts').then(({ useToastsStore }) => useToastsStore().error(String(e))),
+        );
+      return;
+    case 'help.exportLogs':
+      void invoke<string>('sync_export_logs_to_desktop')
+        .then((zipPath) =>
+          void import('./stores/toasts').then(({ useToastsStore }) =>
+            useToastsStore().success(
+              settings.language?.startsWith('zh')
+                ? `日志已打包至：${zipPath}`
+                : `Logs exported to: ${zipPath}`,
+            ),
+          ),
+        )
+        .catch((e) =>
+          void import('./stores/toasts').then(({ useToastsStore }) => useToastsStore().error(String(e))),
+        );
+      return;
     case 'help.checkUpdate':
       void updateCheck.manualCheckUpdate();
       return;
@@ -1313,6 +1508,14 @@ function onStrayLinkClick(e: MouseEvent) {
 function onDomMenuAction(e: Event) {
   const id = (e as CustomEvent<string>).detail;
   if (id) dispatchMenuAction(id);
+}
+
+// #824 — Record network offline/online transitions in the unified daily log.
+function onNetworkOffline() {
+  appendLocalLog('网络中断');
+}
+function onNetworkOnline() {
+  appendLocalLog('网络连接恢复');
 }
 
 // Window size + position are persisted by tauri-plugin-window-state on the
@@ -1551,7 +1754,11 @@ onMounted(async () => {
   // setting look dead whenever restore-tabs was off: last-used mode always
   // won). Defer instead: apply reading the moment the first readable tab
   // appears (file opened / first text typed), then stop watching.
-  if (settings.startupViewMode && settings.startupViewMode !== settings.viewMode) {
+  // Discussion #816 — Consume one-shot post-upgrade restore marker now that
+  // tabs & tiles stores have hydrated; skip pinned startupViewMode override
+  // so the user returns to the exact editor mode they were writing in.
+  const restoredFromUpgrade = consumeUpgradeRestorePending();
+  if (!restoredFromUpgrade && settings.startupViewMode && settings.startupViewMode !== settings.viewMode) {
     const hasReadable = () =>
       tabs.tabs.some((t) => t.filePath || (t.content && t.content.trim().length > 0));
     if (settings.startupViewMode !== 'reading' || hasReadable()) {
@@ -1713,7 +1920,7 @@ onMounted(async () => {
   // the one being closed in the payload — the event reaches every window, and
   // each must only act on its own close.
   try {
-    await listen<string>('solomd://close-requested', async (e) => {
+    unlistenCloseRequested = await listen<string>('solomd://close-requested', async (e) => {
       const me = getCurrentWindow().label;
       if (e.payload && e.payload !== me) return;
       if (tableEditor.session) {
@@ -1774,12 +1981,14 @@ onMounted(async () => {
   // Windows unified title bar: the in-app menubar (Toolbar.vue) dispatches
   // the same action ids through a DOM event — no Tauri round-trip needed.
   window.addEventListener('solomd:menu-action', onDomMenuAction);
+  window.addEventListener('offline', onNetworkOffline);
+  window.addEventListener('online', onNetworkOnline);
 
   // Drag-drop file open
   try {
     const webview = getCurrentWebview();
     const IMAGE_DROP_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'tiff']);
-    await webview.onDragDropEvent(async (event) => {
+    unlistenDragDrop = await webview.onDragDropEvent(async (event) => {
       if (event.payload.type === 'drop') {
         for (const path of event.payload.paths) {
           const ext = (path.split('.').pop() || '').toLowerCase();
@@ -1808,6 +2017,9 @@ onMounted(async () => {
   // Auto-check for updates — once startup has settled; nobody waits on it,
   // and it shouldn't share the main thread with the first keystrokes.
   if (!isIOS() && settings.autoCheckUpdate) runWhenIdle(() => void checkForUpdatesNow());
+
+  // #824 — Mark UI boot ready in the unified daily log.
+  appendLocalLog('SoloMD启动就绪');
 });
 
 async function checkForUpdatesNow(): Promise<void> {
@@ -1868,10 +2080,62 @@ function onCloseTypeLens() { typeLensOpen.value = false; }
 function onOpenView() { viewOpen.value = true; basesOpen.value = false; typeLensOpen.value = false; }
 function onCloseView() { viewOpen.value = false; }
 
+function scheduleAnchorJumpAfterOpen(anchor?: string) {
+  const clean = (anchor || '').trim();
+  if (!clean) return;
+  const fire = () => {
+    window.dispatchEvent(
+      new CustomEvent('solomd:anchor-goto', {
+        detail: { anchor: clean, highlight: true },
+      }),
+    );
+  };
+  nextTick(() => {
+    window.requestAnimationFrame(() => {
+      fire();
+      window.setTimeout(fire, 120);
+    });
+  });
+}
+
 async function onWikiOpen(e: Event) {
   const detail = (e as CustomEvent).detail || {};
-  const target: string = detail.target || '';
-  if (!target) return;
+  const rawTarget: string = detail.target || '';
+  const explicitHeading: string | undefined =
+    typeof detail.heading === 'string' && detail.heading.trim() ? detail.heading.trim() : undefined;
+  const parsed = parseWikilinkTarget(rawTarget);
+  const target = parsed.target;
+  const heading = explicitHeading || parsed.heading;
+
+  // #825 — Same-file heading or block reference (`[[#Heading]]`, `[[#^blockid]]`).
+  if (!target) {
+    if (heading) {
+      window.dispatchEvent(
+        new CustomEvent('solomd:anchor-goto', {
+          detail: { anchor: heading, highlight: true },
+        }),
+      );
+    }
+    return;
+  }
+
+  // #825 — Local absolute filesystem path (`[[C:/.../note.md#^blockid]]`,
+  // `[[/Users/.../note.md]]`), including standalone `.md` files outside the workspace.
+  if (isAbsoluteLocalPath(target)) {
+    const candidates = /\.[a-z0-9]+$/i.test(target) ? [target] : [`${target}.md`, target];
+    for (const cand of candidates) {
+      try {
+        await files.openPath(cand, { bypassNewWindow: true });
+        scheduleAnchorJumpAfterOpen(heading);
+        return;
+      } catch {
+        // try next candidate
+      }
+    }
+    console.warn('[wiki-open] absolute openPath failed:', target);
+    return;
+  }
+
   // #116 — a path-like target (`./sub/foo.md`, `../notes/bar.md`, `dir/x.md`)
   // is a RELATIVE reference, not a bare wiki stem. Resolve it against the
   // active file's directory and open directly — the same logic Preview.vue
@@ -1888,18 +2152,25 @@ async function onWikiOpen(e: Event) {
       // "./sub/foo.md" → "sub/foo.md"; "../notes/bar.md" is kept so the
       // filesystem normalizes dir + "../…" itself.
       const cleaned = target.startsWith('./') ? target.slice(2) : target;
-      try {
-        await files.openPath(dir + cleaned, { bypassNewWindow: true });
-        return;
-      } catch (err) {
-        console.warn('[wiki-open] relative openPath failed:', dir + cleaned, err);
-        // fall through to stem resolution as a best effort
+      const relCandidates = /\.[a-z0-9]+$/i.test(cleaned)
+        ? [dir + cleaned]
+        : [dir + cleaned + '.md', dir + cleaned];
+      for (const cand of relCandidates) {
+        try {
+          await files.openPath(cand, { bypassNewWindow: true });
+          scheduleAnchorJumpAfterOpen(heading);
+          return;
+        } catch (err) {
+          console.warn('[wiki-open] relative openPath failed:', cand, err);
+          // fall through to stem resolution as a best effort
+        }
       }
     }
   }
   const path = await workspaceIndex.resolve(target);
   if (path) {
     await files.openPath(path, { bypassNewWindow: true });
+    scheduleAnchorJumpAfterOpen(heading);
   } else {
     // #278 — the index can miss a folder-style target (a file created since
     // the last scan, or a path the scanner normalized differently). Try it
@@ -1913,6 +2184,7 @@ async function onWikiOpen(e: Event) {
       for (const cand of candidates) {
         try {
           await files.openPath(cand, { bypassNewWindow: true });
+          scheduleAnchorJumpAfterOpen(heading);
           return;
         } catch {
           // try the next candidate
@@ -1927,10 +2199,11 @@ async function onWikiOpen(e: Event) {
   }
 }
 function onOpenSettingsEvent(e: Event) {
-  // Optional `detail.section` lets callers (toolbar AI button, RAG
-  // empty state, etc.) deep-link into a specific Settings category.
-  const section = (e as CustomEvent).detail?.section ?? null;
-  openSettingsAt(section);
+  // Optional `detail.section` & `detail.syncBranch` let callers (toolbar AI
+  // button, RAG empty state, sync auth recovery guide, etc.) deep-link straight
+  // into a specific Settings category and Sync sub-tab.
+  const detail = (e as CustomEvent<{ section?: string | null; syncBranch?: string | null }>).detail;
+  openSettingsAt(detail?.section ?? null, detail?.syncBranch ?? null);
 }
 function onOpenAgentWizard() {
   wizardOpen.value = true;
@@ -1941,6 +2214,25 @@ function onLeaveCenterOverlay() {
   if (basesOpen.value) basesOpen.value = false;
   if (typeLensOpen.value) typeLensOpen.value = false;
   if (viewOpen.value) viewOpen.value = false;
+}
+
+// #856 — Alt+1…0 pick the Nth visible right-sidebar pane (tabbed layout
+// switches the active tab; stacked layout scrolls the pane into view).
+// An index past the visible panes does nothing.
+function onSwitchRsPane(e: Event) {
+  const index = Number((e as CustomEvent<{ index?: number }>).detail?.index);
+  if (!Number.isInteger(index) || index < 0) return;
+  const pane = visibleRsPanes.value[index];
+  if (!pane) return;
+  settings.ensureRightSidebarVisible();
+  settings.setActiveRightTab(pane.id);
+  if (settings.rightSidebarLayout !== 'tabs') {
+    void nextTick(() => {
+      document
+        .querySelector(`[data-rs-pane="${pane.id}"]`)
+        ?.scrollIntoView({ block: 'nearest' });
+    });
+  }
 }
 
 window.addEventListener('solomd:wiki-open', onWikiOpen as EventListener);
@@ -1956,6 +2248,9 @@ window.addEventListener(VIEW_OPEN_EVENT, onOpenView as EventListener);
 window.addEventListener(VIEW_CLOSE_EVENT, onCloseView as EventListener);
 window.addEventListener('solomd:leave-center-overlay', onLeaveCenterOverlay);
 window.addEventListener('solomd:open-settings', onOpenSettingsEvent as EventListener);
+window.addEventListener('solomd:open-sync-conflicts', onOpenSyncConflictsEvent);
+window.addEventListener('solomd:open-unused-assets', onOpenUnusedAssetsEvent);
+window.addEventListener('solomd:switch-rs-pane', onSwitchRsPane);
 
 function onPageHide() {
   flushPendingEdits();
@@ -1988,6 +2283,9 @@ onBeforeUnmount(() => {
   window.removeEventListener(VIEW_OPEN_EVENT, onOpenView as EventListener);
   window.removeEventListener(VIEW_CLOSE_EVENT, onCloseView as EventListener);
   window.removeEventListener('solomd:open-settings', onOpenSettingsEvent as EventListener);
+  window.removeEventListener('solomd:open-sync-conflicts', onOpenSyncConflictsEvent);
+  window.removeEventListener('solomd:open-unused-assets', onOpenUnusedAssetsEvent);
+  window.removeEventListener('solomd:switch-rs-pane', onSwitchRsPane);
   window.removeEventListener('solomd:open-agent-wizard', onOpenAgentWizard);
   window.removeEventListener('solomd:open-image-url-dialog', onOpenImageUrlDialog);
   window.removeEventListener('solomd:open-insert-table-dialog', onOpenInsertTableDialog);
@@ -2001,9 +2299,19 @@ onBeforeUnmount(() => {
     unlistenMenu = null;
   }
   window.removeEventListener('solomd:menu-action', onDomMenuAction);
+  window.removeEventListener('offline', onNetworkOffline);
+  window.removeEventListener('online', onNetworkOnline);
   if (unlistenWindowDestroyed) {
     unlistenWindowDestroyed();
     unlistenWindowDestroyed = null;
+  }
+  if (unlistenCloseRequested) {
+    unlistenCloseRequested();
+    unlistenCloseRequested = null;
+  }
+  if (unlistenDragDrop) {
+    unlistenDragDrop();
+    unlistenDragDrop = null;
   }
 });
 
@@ -2029,6 +2337,7 @@ const showTagsPane = computed(
 const showTasksPane = computed(
   () => settings.showTasksPanel && !!workspace.currentFolder,
 );
+const showSnippetsPane = computed(() => settings.showSnippetsPanel);
 // v4.6 F4 — Neighborhood relationship explorer. Markdown-only, needs a folder
 // (frontmatter wikilink groups are resolved against the workspace index).
 const showNeighborhoodPane = computed(
@@ -2115,6 +2424,12 @@ function phoneShowEditor() {
 // covering it with a stale drawer scrim.
 watch(isNarrow, (narrow, wasNarrow) => {
   if (wasNarrow === undefined || narrow === wasNarrow) return;
+  // #778 — Foldable posture continuity only applies on mobile/tablet devices.
+  // On desktop (especially Linux WebKitGTK where the WebView can briefly report
+  // 0×0 before window-state restores), a `true -> false` transition saw
+  // `phone.view === 'home'` and forcibly flipped `settings.showFileTree` back
+  // to `true` on every launch, erasing the user's collapsed-sidebar preference.
+  if (!isMobile()) return;
   if (wasNarrow && !narrow) {
     // Unfolded (outer → inner display):
     if (phone.view === 'editor') {
@@ -2240,6 +2555,7 @@ const rightSidebarHasRenderablePane = computed(
     showRelationshipsPane.value ||
     showTagsPane.value ||
     showTasksPane.value ||
+    showSnippetsPane.value ||
     showNeighborhoodPane.value ||
     showTypesPane.value ||
     showHistoryPane.value ||
@@ -2305,20 +2621,21 @@ const visibleRsPanes = computed(() => {
   // v4.3.0 issue #57b — order driven by settings.rsPaneOrder so users can
   // drag-reorder. Unknown ids (newly-shipped future panes) get appended at
   // the end so a SoloMD update doesn't blow away an existing user layout.
-  const all: Record<'search' | 'outline' | 'backlinks' | 'relationships' | 'tags' | 'tasks' | 'neighborhood' | 'types' | 'history' | 'inspector' | 'agent', boolean> = {
+  const all: Record<'search' | 'outline' | 'backlinks' | 'relationships' | 'tags' | 'tasks' | 'snippets' | 'neighborhood' | 'types' | 'history' | 'inspector' | 'agent', boolean> = {
     search: showSearchPane.value,
     outline: showOutlinePane.value,
     backlinks: showBacklinksPane.value,
     relationships: showRelationshipsPane.value,
     tags: showTagsPane.value,
     tasks: showTasksPane.value,
+    snippets: showSnippetsPane.value,
     neighborhood: showNeighborhoodPane.value,
     types: showTypesPane.value,
     history: showHistoryPane.value,
     inspector: showInspectorPane.value,
     agent: showAgentPane.value,
   };
-  const known = ['search', 'outline', 'backlinks', 'relationships', 'tags', 'tasks', 'neighborhood', 'types', 'history', 'inspector', 'agent'] as const;
+  const known = ['search', 'outline', 'backlinks', 'relationships', 'tags', 'tasks', 'snippets', 'neighborhood', 'types', 'history', 'inspector', 'agent'] as const;
   const ordered: string[] = [];
   for (const id of settings.rsPaneOrder || []) {
     if (id in all && !ordered.includes(id)) ordered.push(id);
@@ -2328,8 +2645,66 @@ const visibleRsPanes = computed(() => {
   }
   return ordered
     .filter((id) => all[id as keyof typeof all])
-    .map((id) => ({ id: id as 'search' | 'outline' | 'backlinks' | 'relationships' | 'tags' | 'tasks' | 'neighborhood' | 'types' | 'history' | 'inspector' | 'agent' }));
+    .map((id) => ({ id: id as 'search' | 'outline' | 'backlinks' | 'relationships' | 'tags' | 'tasks' | 'snippets' | 'neighborhood' | 'types' | 'history' | 'inspector' | 'agent' }));
 });
+
+// #637 — Sync Conflict & Snapshot Manager modal state.
+const syncConflictOpen = ref(false);
+function onOpenSyncConflictsEvent() {
+  settingsOpen.value = false;
+  syncConflictOpen.value = true;
+}
+
+// #759 — Unused Assets (`_assets/`) Cleanup modal state.
+const unusedAssetsOpen = ref(false);
+function onOpenUnusedAssetsEvent() {
+  settingsOpen.value = false;
+  unusedAssetsOpen.value = true;
+}
+
+// #647 — Right sidebar vertical multi-tab layout support.
+const RS_PANE_ICONS: Record<string, string> = {
+  search: 'search',
+  outline: 'outline',
+  backlinks: 'external',
+  relationships: 'type-project',
+  tags: 'type-generic',
+  tasks: 'list-bullet',
+  snippets: 'code',
+  neighborhood: 'type-idea',
+  types: 'type-book',
+  history: 'recent',
+  inspector: 'settings',
+  agent: 'live',
+};
+const effectiveRightTab = computed(() => {
+  const panes = visibleRsPanes.value;
+  if (panes.length === 0) return null;
+  if (panes.some((p) => p.id === settings.activeRightTab)) return settings.activeRightTab;
+  return panes[0].id;
+});
+const renderedRsPanes = computed(() => {
+  const panes = visibleRsPanes.value;
+  if (settings.rightSidebarLayout !== 'tabs') return panes;
+  const active = effectiveRightTab.value;
+  return active ? panes.filter((p) => p.id === active) : panes.slice(0, 1);
+});
+watch(
+  () => visibleRsPanes.value.map((p) => p.id),
+  (nextIds, prevIds) => {
+    if (prevIds && prevIds.length > 0 && nextIds.length === prevIds.length + 1) {
+      const prevSet = new Set<string>(prevIds);
+      const added = nextIds.find((id) => !prevSet.has(id));
+      if (added) {
+        settings.setActiveRightTab(added);
+        return;
+      }
+    }
+    if (nextIds.length > 0 && !(nextIds as string[]).includes(settings.activeRightTab)) {
+      settings.setActiveRightTab(nextIds[0]);
+    }
+  },
+);
 
 // #131 — sidebar pane reordering via the ⋮⋮ grip.
 //
@@ -2354,16 +2729,24 @@ function startPaneReorder(e: PointerEvent, id: string) {
     return host?.getAttribute('data-rs-pane') || null;
   };
   const onMove = (m: PointerEvent) => {
+    if (m.pointerType === 'mouse' && (m.buttons & 1) === 0) {
+      cleanup();
+      return;
+    }
     const over = paneUnder(m.clientX, m.clientY);
     dragOverPaneId.value = over && over !== id ? over : null;
   };
-  const onUp = () => {
+  const cleanup = () => {
     document.removeEventListener('pointermove', onMove);
     document.removeEventListener('pointerup', onUp);
-    const src = draggingPaneId.value;
-    const tgt = dragOverPaneId.value;
+    document.removeEventListener('pointercancel', cleanup);
     draggingPaneId.value = null;
     dragOverPaneId.value = null;
+  };
+  const onUp = () => {
+    const src = draggingPaneId.value;
+    const tgt = dragOverPaneId.value;
+    cleanup();
     if (!src || !tgt || src === tgt) return;
     // Index into the full order list (not just the visible subset) so the
     // reorder survives toggling pane visibility off + on.
@@ -2374,6 +2757,7 @@ function startPaneReorder(e: PointerEvent, id: string) {
   };
   document.addEventListener('pointermove', onMove);
   document.addEventListener('pointerup', onUp);
+  document.addEventListener('pointercancel', cleanup);
 }
 
 // Sidebar visibility / pane composition changes the editor's available
@@ -2424,10 +2808,17 @@ function paneStyle(id: string) {
 // bumps to 440 when the agent panel is on (chat needs real estate).
 // User resizes above the auto-bump are honored.
 const sideSidebarStyle = computed(() => {
-  const w =
-    showAgentPane.value && settings.sideSidebarWidth <= 260
+  const isTabs = settings.rightSidebarLayout === 'tabs';
+  const agentFocused = isTabs
+    ? effectiveRightTab.value === 'agent'
+    : showAgentPane.value;
+  const baseW =
+    agentFocused && settings.sideSidebarWidth <= 260
       ? 440
       : settings.sideSidebarWidth;
+  // #647 — Account for the 36px vertical tab rail so the active pane keeps
+  // its full configured width without squishing panel headers.
+  const w = isTabs ? baseW + 36 : baseW;
   return { width: `${w}px`, flexBasis: `${w}px` };
 });
 
@@ -2588,12 +2979,37 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
         <aside
           v-if="showRightSidebar && settings.outlineSide === 'left'"
           class="side-sidebar side-sidebar--left"
+          :class="{ 'side-sidebar--tabbed': settings.rightSidebarLayout === 'tabs' }"
           :style="sideSidebarStyle"
           @contextmenu.prevent="openSidebarCtx"
         >
           <div class="side-sidebar__resize side-sidebar__resize--right" @mousedown="onSidebarResize('left', $event)" />
-          <template v-for="(p, idx) in visibleRsPanes" :key="p.id">
-            <RsSplitter v-if="idx > 0" :above="visibleRsPanes[idx-1].id" :below="p.id" />
+          <div v-if="settings.rightSidebarLayout === 'tabs'" class="side-sidebar__rail side-sidebar__rail--left">
+            <button
+              v-for="p in visibleRsPanes"
+              :key="p.id"
+              type="button"
+              class="side-sidebar__tab"
+              :class="{ 'is-active': effectiveRightTab === p.id }"
+              :title="t(`rsPane.${p.id}`)"
+              :aria-label="t(`rsPane.${p.id}`)"
+              @click="settings.setActiveRightTab(p.id)"
+            >
+              <RsIcon :name="RS_PANE_ICONS[p.id] || 'outline'" :size="16" />
+            </button>
+            <div class="side-sidebar__rail-spacer" />
+            <button
+              type="button"
+              class="side-sidebar__tab side-sidebar__tab--layout"
+              :title="settings.language?.startsWith('zh') ? '切换为纵向堆叠模式' : 'Switch to stacked layout'"
+              @click="settings.toggleRightSidebarLayout()"
+            >
+              <RsIcon name="sidebar-right" :size="15" />
+            </button>
+          </div>
+          <div class="side-sidebar__body">
+          <template v-for="(p, idx) in renderedRsPanes" :key="p.id">
+            <RsSplitter v-if="settings.rightSidebarLayout !== 'tabs' && idx > 0" :above="renderedRsPanes[idx-1].id" :below="p.id" />
             <div
               :data-rs-pane="p.id"
               :class="[
@@ -2602,9 +3018,10 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
                 draggingPaneId === p.id ? 'rs-pane-host--dragging' : '',
                 dragOverPaneId === p.id ? 'rs-pane-host--drop-target' : '',
               ]"
-              :style="paneStyle(p.id)"
+              :style="settings.rightSidebarLayout === 'tabs' ? {} : paneStyle(p.id)"
             >
               <div
+                v-if="settings.rightSidebarLayout !== 'tabs'"
                 class="rs-pane-grip"
                 :title="t('rsPane.dragToReorder')"
                 @pointerdown="startPaneReorder($event, p.id)"
@@ -2612,7 +3029,7 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
               <GlobalSearch
                 v-if="p.id === 'search'"
                 :prefill="searchPrefill"
-                @close="searchOpen = false"
+                @close="closeGlobalSearch"
               />
               <Outline v-if="p.id === 'outline'" :cursor-line="outlineLine" @goto="onOutlineGoto" />
               <BacklinksPanel v-if="p.id === 'backlinks'" @close="ctxToggle(() => settings.toggleBacklinks())" />
@@ -2625,6 +3042,10 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
               <TasksPanel
                 v-if="p.id === 'tasks'"
                 @close="ctxToggle(() => settings.toggleTasksPanel())"
+              />
+              <SnippetsPanel
+                v-if="p.id === 'snippets'"
+                :selection-text="selectionText"
               />
               <NeighborhoodPanel
                 v-if="p.id === 'neighborhood'"
@@ -2643,6 +3064,7 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
               />
             </div>
           </template>
+          </div>
         </aside>
         <div class="content">
           <BasesView v-if="basesOpen" />
@@ -2655,12 +3077,14 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
         <aside
           v-if="showRightSidebar && settings.outlineSide !== 'left'"
           class="side-sidebar side-sidebar--right"
+          :class="{ 'side-sidebar--tabbed': settings.rightSidebarLayout === 'tabs' }"
           :style="sideSidebarStyle"
           @contextmenu.prevent="openSidebarCtx"
         >
           <div class="side-sidebar__resize side-sidebar__resize--left" @mousedown="onSidebarResize('right', $event)" />
-          <template v-for="(p, idx) in visibleRsPanes" :key="p.id">
-            <RsSplitter v-if="idx > 0" :above="visibleRsPanes[idx-1].id" :below="p.id" />
+          <div class="side-sidebar__body">
+          <template v-for="(p, idx) in renderedRsPanes" :key="p.id">
+            <RsSplitter v-if="settings.rightSidebarLayout !== 'tabs' && idx > 0" :above="renderedRsPanes[idx-1].id" :below="p.id" />
             <div
               :data-rs-pane="p.id"
               :class="[
@@ -2669,9 +3093,10 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
                 draggingPaneId === p.id ? 'rs-pane-host--dragging' : '',
                 dragOverPaneId === p.id ? 'rs-pane-host--drop-target' : '',
               ]"
-              :style="paneStyle(p.id)"
+              :style="settings.rightSidebarLayout === 'tabs' ? {} : paneStyle(p.id)"
             >
               <div
+                v-if="settings.rightSidebarLayout !== 'tabs'"
                 class="rs-pane-grip"
                 :title="t('rsPane.dragToReorder')"
                 @pointerdown="startPaneReorder($event, p.id)"
@@ -2679,7 +3104,7 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
               <GlobalSearch
                 v-if="p.id === 'search'"
                 :prefill="searchPrefill"
-                @close="searchOpen = false"
+                @close="closeGlobalSearch"
               />
               <Outline v-if="p.id === 'outline'" :cursor-line="outlineLine" @goto="onOutlineGoto" />
               <BacklinksPanel v-if="p.id === 'backlinks'" @close="ctxToggle(() => settings.toggleBacklinks())" />
@@ -2692,6 +3117,10 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
               <TasksPanel
                 v-if="p.id === 'tasks'"
                 @close="ctxToggle(() => settings.toggleTasksPanel())"
+              />
+              <SnippetsPanel
+                v-if="p.id === 'snippets'"
+                :selection-text="selectionText"
               />
               <NeighborhoodPanel
                 v-if="p.id === 'neighborhood'"
@@ -2710,6 +3139,30 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
               />
             </div>
           </template>
+          </div>
+          <div v-if="settings.rightSidebarLayout === 'tabs'" class="side-sidebar__rail side-sidebar__rail--right">
+            <button
+              v-for="p in visibleRsPanes"
+              :key="p.id"
+              type="button"
+              class="side-sidebar__tab"
+              :class="{ 'is-active': effectiveRightTab === p.id }"
+              :title="t(`rsPane.${p.id}`)"
+              :aria-label="t(`rsPane.${p.id}`)"
+              @click="settings.setActiveRightTab(p.id)"
+            >
+              <RsIcon :name="RS_PANE_ICONS[p.id] || 'outline'" :size="16" />
+            </button>
+            <div class="side-sidebar__rail-spacer" />
+            <button
+              type="button"
+              class="side-sidebar__tab side-sidebar__tab--layout"
+              :title="settings.language?.startsWith('zh') ? '切换为纵向堆叠模式' : 'Switch to stacked layout'"
+              @click="settings.toggleRightSidebarLayout()"
+            >
+              <RsIcon name="sidebar-right" :size="15" />
+            </button>
+          </div>
         </aside>
       </div>
         </div>
@@ -2736,15 +3189,16 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
       <Teleport to="body">
         <div
           v-if="sidebarCtx"
+          ref="sidebarCtxEl"
           class="sidebar-ctx"
           :style="{ left: sidebarCtx.x + 'px', top: sidebarCtx.y + 'px' }"
           @click.stop
         >
-          <label class="sidebar-ctx__item" @click="ctxToggle(() => { searchOpen = !searchOpen })">
+          <label class="sidebar-ctx__item" @click="ctxToggle(() => { searchOpen = !searchOpen; if (searchOpen) settings.setActiveRightTab('search'); })">
             <span class="sidebar-ctx__check">{{ searchOpen ? '✓' : '' }}</span>
             {{ t('rsPane.search') }}
           </label>
-          <label class="sidebar-ctx__item" @click="ctxToggle(() => { if (tabs.activeTab) tabs.toggleOutline(tabs.activeTab.id) })">
+          <label class="sidebar-ctx__item" @click="ctxToggle(() => { if (tabs.activeTab) { tabs.toggleOutline(tabs.activeTab.id); if (tabs.activeTab.showOutline) settings.setActiveRightTab('outline'); } })">
             <span class="sidebar-ctx__check">{{ showOutlinePane ? '✓' : '' }}</span>
             {{ t('rsPane.outline') }}
           </label>
@@ -2764,6 +3218,10 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
             <span class="sidebar-ctx__check">{{ settings.showTasksPanel ? '✓' : '' }}</span>
             {{ t('rsPane.tasks') }}
           </label>
+          <label class="sidebar-ctx__item" @click="ctxToggle(() => { settings.toggleSnippetsPanel() })">
+            <span class="sidebar-ctx__check">{{ settings.showSnippetsPanel ? '✓' : '' }}</span>
+            {{ t('menubar.paneSnippets') }}
+          </label>
           <label class="sidebar-ctx__item" @click="ctxToggle(() => { settings.toggleNeighborhood() })">
             <span class="sidebar-ctx__check">{{ settings.showNeighborhood ? '✓' : '' }}</span>
             {{ t('rsPane.neighborhood') }}
@@ -2780,8 +3238,13 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
             <span class="sidebar-ctx__check">{{ settings.showAgentPanel ? '✓' : '' }}</span>
             {{ t('rsPane.agent') }}
           </label>
+          <div style="height: 1px; background: var(--hairline); margin: 4px 0;" />
+          <label class="sidebar-ctx__item" @click="settings.toggleRightSidebarLayout(); closeSidebarCtx()">
+            <span class="sidebar-ctx__check">{{ settings.rightSidebarLayout === 'tabs' ? '✓' : '' }}</span>
+            {{ settings.language?.startsWith('zh') ? '竖向多标签模式' : 'Vertical tab mode' }}
+          </label>
         </div>
-        <div v-if="sidebarCtx" class="sidebar-ctx__backdrop" @click="closeSidebarCtx" />
+        <div v-if="sidebarCtx" class="sidebar-ctx__backdrop" @click="closeSidebarCtx" @contextmenu.prevent="closeSidebarCtx" />
       </Teleport>
 
     <AIRewriteOverlay
@@ -2800,7 +3263,8 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
       v-if="SettingsPanelC"
       :open="settingsLazyOpen"
       :initial-section="settingsInitialSection"
-      @close="settingsOpen = false; settingsInitialSection = null; refreshAiHasKey()"
+      :initial-sync-branch="settingsInitialSyncBranch"
+      @close="settingsOpen = false; settingsInitialSection = null; settingsInitialSyncBranch = null; refreshAiHasKey()"
     />
     <component :is="MarkdownHelpC" v-if="MarkdownHelpC" :open="helpLazyOpen" :tab="helpTab" @close="helpOpen = false" />
     <component
@@ -2813,6 +3277,9 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
     <component :is="CjkProofreadC" v-if="CjkProofreadC" :open="cjkProofreadLazyOpen" @close="cjkProofreadOpen = false" />
     <component :is="AboutDialogC" v-if="AboutDialogC" :open="aboutLazyOpen" @close="aboutOpen = false" />
     <component :is="AgentSetupWizardC" v-if="!IS_APP_STORE_BUILD && AgentSetupWizardC" :open="wizardLazyOpen" @close="wizardOpen = false" />
+    <SyncConflictModal v-if="syncConflictOpen" v-model="syncConflictOpen" />
+    <SyncConflictGuardModal />
+    <UnusedAssetsModal v-if="unusedAssetsOpen" v-model="unusedAssetsOpen" />
     <UnsavedDialog
       :open="unsavedOpen"
       :mode="unsavedMode"
@@ -2848,6 +3315,7 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
     <ViewEditorDialog />
     <TemplatePickerDialog />
     <WhiteboardOverlay />
+    <ExcalidrawOverlay />
     <FileChangedDialog
       :open="fileChangedOpen"
       :file-name="fileChangedFileName"
@@ -3107,6 +3575,63 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
   flex: 0 0 260px;
   min-width: 240px;
   background: var(--bg);
+}
+.side-sidebar--tabbed {
+  flex-direction: row;
+}
+.side-sidebar__body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.side-sidebar__rail {
+  flex: 0 0 36px;
+  width: 36px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 0;
+  gap: 4px;
+  background: var(--bg-sidebar, var(--bg));
+}
+.side-sidebar__rail--right {
+  border-left: var(--bd-hair);
+}
+.side-sidebar__rail--left {
+  border-right: var(--bd-hair);
+}
+.side-sidebar__rail-spacer {
+  flex: 1 1 auto;
+}
+.side-sidebar__tab {
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  position: relative;
+}
+.side-sidebar__tab:hover {
+  color: var(--text);
+  background: var(--fill-1);
+}
+.side-sidebar__tab.is-active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.side-sidebar__tab--layout {
+  opacity: 0.7;
+}
+.side-sidebar__tab--layout:hover {
+  opacity: 1;
 }
 .side-sidebar--left {
   border-right: var(--bd-hair);

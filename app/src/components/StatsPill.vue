@@ -19,9 +19,16 @@ import { useTabsStore } from '../stores/tabs';
 import { useSettingsStore } from '../stores/settings';
 import { useWritingSessionStore } from '../stores/writingSession';
 import { usePomodoroStore } from '../stores/pomodoro';
+import { useGithubSyncStore } from '../stores/githubSync';
 import { cjkWordCount } from '../lib/chinese';
 import { computePdfPageBreaks } from '../lib/pdf-page-breaks';
 import { useInbox } from '../composables/useInbox';
+import {
+  SYNC_AUTH_ISSUE_EVENT,
+  getActiveSyncAuthIssue,
+  openSyncSettingsForIssue,
+  type SyncAuthGuideIssue,
+} from '../lib/sync-auth-guide';
 import { useI18n } from '../i18n';
 import Icon from './Icons.vue';
 import WritingGoals from './WritingGoals.vue';
@@ -37,8 +44,55 @@ const tabs = useTabsStore();
 const settings = useSettingsStore();
 const writingSession = useWritingSessionStore();
 const pomodoro = usePomodoroStore();
+const githubSync = useGithubSyncStore();
 const inbox = useInbox();
 const { t } = useI18n();
+
+// #701 — Live sync status indicator in the always-visible status pill so
+// startup/manual cloud downloads & uploads stay visibly tracked in the status bar.
+const cloudSyncBusy = ref(false);
+const cloudSyncDir = ref<'push' | 'pull'>('pull');
+const cloudSyncPercent = ref(0);
+const cloudSyncMessage = ref('');
+let cloudSyncClearTimer: ReturnType<typeof setTimeout> | null = null;
+let cloudSyncStaleTimer: ReturnType<typeof setTimeout> | null = null;
+let unlistenSyncProgress: (() => void) | null = null;
+// #835 — Persistent clickable alert chip when OAuth token / credentials / passphrase fail.
+const syncAuthIssue = ref<SyncAuthGuideIssue | null>(getActiveSyncAuthIssue());
+function onSyncAuthIssueEvent(ev: Event) {
+  syncAuthIssue.value = (ev as CustomEvent<SyncAuthGuideIssue | null>).detail ?? null;
+}
+function onOpenSyncAuthFix() {
+  if (!syncAuthIssue.value) return;
+  openSyncSettingsForIssue(syncAuthIssue.value);
+}
+
+const liveSyncLabel = computed(() => {
+  const isZh = settings.language === 'zh';
+  if (cloudSyncBusy.value) {
+    const pct = cloudSyncPercent.value > 0 && cloudSyncPercent.value < 100 ? ` ${cloudSyncPercent.value}%` : '';
+    if (cloudSyncPercent.value >= 100) {
+      const isFailure = /❌|失败|failed/i.test(cloudSyncMessage.value);
+      if (isFailure) {
+        return isZh
+          ? (cloudSyncDir.value === 'pull' ? '同步下载失败' : '同步上传失败')
+          : (cloudSyncDir.value === 'pull' ? 'Sync download failed' : 'Sync upload failed');
+      }
+      return isZh
+        ? (cloudSyncDir.value === 'pull' ? '同步下载完成' : '同步上传完成')
+        : (cloudSyncDir.value === 'pull' ? 'Sync downloaded' : 'Sync uploaded');
+    }
+    return isZh
+      ? `${cloudSyncDir.value === 'pull' ? '同步下载中' : '同步上传中'}${pct}`
+      : `${cloudSyncDir.value === 'pull' ? 'Downloading' : 'Uploading'}${pct}`;
+  }
+  if (githubSync.pulling) return isZh ? '同步拉取中…' : 'Pulling…';
+  if (githubSync.pushing) return isZh ? '同步推送中…' : 'Pushing…';
+  return '';
+});
+const liveSyncSpinning = computed(
+  () => (cloudSyncBusy.value && cloudSyncPercent.value < 100) || githubSync.pulling || githubSync.pushing,
+);
 
 // ---- Counts (same tokenizer as the old status bar, lib/chinese.ts) ----
 const content = computed(() => tabs.activeTab?.content ?? '');
@@ -156,13 +210,65 @@ const hidden = computed(() => settings.focusMode && !near.value && !open.value);
 onMounted(() => {
   document.addEventListener('pointerdown', onDocPointerDown, true);
   document.addEventListener('keydown', onKeydown, true);
+  window.addEventListener(SYNC_AUTH_ISSUE_EVENT, onSyncAuthIssueEvent as EventListener);
+  syncAuthIssue.value = getActiveSyncAuthIssue();
   if (settings.focusMode) attachNear(true);
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        // #721 — Match Rust's `solomd://sync-progress` event name (was missing `//`).
+        listen<{ channel: string; direction: 'push' | 'pull'; percent: number; message: string }>(
+          'solomd://sync-progress',
+          (ev) => {
+            const p = ev.payload;
+            if (!p) return;
+            if (cloudSyncClearTimer) {
+              clearTimeout(cloudSyncClearTimer);
+              cloudSyncClearTimer = null;
+            }
+            if (cloudSyncStaleTimer) {
+              clearTimeout(cloudSyncStaleTimer);
+              cloudSyncStaleTimer = null;
+            }
+            cloudSyncBusy.value = true;
+            cloudSyncDir.value = p.direction === 'push' ? 'push' : 'pull';
+            cloudSyncPercent.value = Math.max(0, Math.min(100, Math.round(p.percent ?? 0)));
+            cloudSyncMessage.value = p.message || '';
+            if (cloudSyncPercent.value >= 100) {
+              const clearDelay = /❌|失败|failed/i.test(cloudSyncMessage.value) ? 5000 : 2600;
+              cloudSyncClearTimer = setTimeout(() => {
+                cloudSyncBusy.value = false;
+                cloudSyncMessage.value = '';
+                cloudSyncClearTimer = null;
+              }, clearDelay);
+            } else {
+              // #835 — Safety watchdog so the status pill never stays frozen spinning
+              // at e.g. 5% if a backend sync task aborts without emitting a 100% event.
+              cloudSyncStaleTimer = setTimeout(() => {
+                cloudSyncBusy.value = false;
+                cloudSyncMessage.value = '';
+                cloudSyncStaleTimer = null;
+              }, 90_000);
+            }
+          },
+        ),
+      )
+      .then((unlisten) => {
+        unlistenSyncProgress = unlisten;
+      })
+      .catch(() => {});
+  }
 });
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocPointerDown, true);
   document.removeEventListener('keydown', onKeydown, true);
+  window.removeEventListener(SYNC_AUTH_ISSUE_EVENT, onSyncAuthIssueEvent as EventListener);
   attachNear(false);
   if (raf) cancelAnimationFrame(raf);
+  if (cloudSyncClearTimer) clearTimeout(cloudSyncClearTimer);
+  if (cloudSyncStaleTimer) clearTimeout(cloudSyncStaleTimer);
+  unlistenSyncProgress?.();
+  unlistenSyncProgress = null;
 });
 // Close when the document changes under us (tab switch).
 watch(
@@ -173,10 +279,10 @@ watch(
 
 <template>
   <div
-    v-if="tabs.activeTab"
+    v-if="tabs.activeTab || liveSyncLabel || syncAuthIssue"
     ref="root"
     class="stats-pill"
-    :class="{ 'stats-pill--hidden': hidden, 'stats-pill--open': open }"
+    :class="{ 'stats-pill--hidden': hidden && !liveSyncLabel && !syncAuthIssue, 'stats-pill--open': open }"
     data-stats-pill
   >
     <div v-if="open" class="stats-pop" role="dialog" :aria-label="t('statsPill.title')">
@@ -259,13 +365,31 @@ watch(
         </button>
       </div>
     </div>
-    <button
-      class="stats-pill__btn"
-      :aria-expanded="open"
-      :aria-label="t('statsPill.title')"
-      @click="toggle"
-    >
-      <span>{{ pillLabel }}</span>
+    <div class="stats-pill__row">
+      <button
+        v-if="syncAuthIssue"
+        type="button"
+        class="stats-pill__auth-alert"
+        :title="settings.language === 'zh' ? syncAuthIssue.detailZh : syncAuthIssue.detailEn"
+        @click="onOpenSyncAuthFix"
+      >
+        <span aria-hidden="true">⚠</span>
+        <span>{{ settings.language === 'zh' ? syncAuthIssue.pillLabelZh : syncAuthIssue.pillLabelEn }}</span>
+      </button>
+      <button
+        class="stats-pill__btn"
+        :aria-expanded="open"
+        :aria-label="t('statsPill.title')"
+        @click="toggle"
+      >
+      <template v-if="liveSyncLabel">
+        <span class="stats-pill__sync" :title="cloudSyncMessage || liveSyncLabel">
+          <span class="stats-pill__sync-icon" :class="{ 'is-spinning': liveSyncSpinning }" aria-hidden="true">{{ liveSyncSpinning ? '↻' : '✓' }}</span>
+          <span class="stats-pill__sync-text">{{ cloudSyncMessage ? `${liveSyncLabel} · ${cloudSyncMessage}` : liveSyncLabel }}</span>
+        </span>
+        <span v-if="tabs.activeTab" class="stats-pill__sep" aria-hidden="true">·</span>
+      </template>
+      <span v-if="tabs.activeTab">{{ pillLabel }}</span>
       <template v-if="pdfPagination">
         <span class="stats-pill__sep" aria-hidden="true">·</span>
         <span class="stats-pill__pdf">
@@ -285,7 +409,8 @@ watch(
         <span class="stats-pill__sep" aria-hidden="true">·</span>
         {{ t('statsPill.selectedShort', { n: fmt(selStats.total) }) }}
       </span>
-    </button>
+      </button>
+    </div>
   </div>
 </template>
 
@@ -303,6 +428,37 @@ watch(
 }
 .stats-pill--hidden {
   opacity: 0;
+}
+.stats-pill__row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.stats-pill__auth-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, #d97706 48%, transparent);
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, #f59e0b 14%, var(--bg));
+  color: #b45309;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  transition: background var(--dur) var(--ease-out), border-color var(--dur) var(--ease-out);
+}
+.stats-pill__auth-alert:hover {
+  background: color-mix(in srgb, #f59e0b 22%, var(--bg));
+  border-color: color-mix(in srgb, #d97706 72%, transparent);
+}
+:root[data-theme-family='dark'] .stats-pill__auth-alert {
+  color: #fbbf24;
+  background: color-mix(in srgb, #f59e0b 18%, var(--bg));
 }
 .stats-pill__btn {
   display: inline-flex;
@@ -337,6 +493,28 @@ watch(
 }
 .stats-pill__sep {
   opacity: 0.6;
+}
+.stats-pill__sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-text);
+  font-weight: 500;
+  max-width: min(460px, 50vw);
+}
+.stats-pill__sync-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stats-pill__sync-icon.is-spinning {
+  display: inline-block;
+  animation: stats-pill-spin 1s linear infinite;
+}
+@keyframes stats-pill-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .stats-pill__sel {
   display: inline-flex;

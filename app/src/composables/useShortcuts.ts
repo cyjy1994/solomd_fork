@@ -187,6 +187,18 @@ export function useShortcuts(hooks: Hooks = {}) {
     // Mirrors the file-tree toggle on the right: hides / shows the Outline /
     // Backlinks / Tags / History / Agent strip wholesale.
     'view.toggleRightSidebar': () => settings.toggleRightSidebar(),
+    // #856 — Alt+1…0 pick the Nth visible right-sidebar pane. App.vue owns
+    // the visible order and the actual switch; out-of-range indices no-op.
+    ...Object.fromEntries(
+      Array.from({ length: 10 }, (_, i) => [
+        `rs.pane${i + 1}`,
+        () => {
+          window.dispatchEvent(
+            new CustomEvent('solomd:switch-rs-pane', { detail: { index: i } }),
+          );
+        },
+      ]),
+    ),
     'view.toggleOutline': () => runById('view.toggleOutline'),
     'view.toggleInspector': () => settings.toggleInspector(),
     'view.toggleToolbar': () => settings.toggleToolbarHidden(),
@@ -207,11 +219,11 @@ export function useShortcuts(hooks: Hooks = {}) {
 
     'palette.open': () => hooks.openPalette?.(),
     'quickSwitcher.open': () => hooks.openQuickSwitcher?.(),
-    // Prefers semantic search when the user has opted in; otherwise keeps the
-    // keyword search so muscle memory carries over.
+    // #868 — Converge all workspace/folder search entry points onto the
+    // persistent right-sidebar Search Panel (which now integrates Semantic,
+    // Regex, Match Case, Whole Word, and Scope selection).
     'search.global': () => {
-      if (settings.ragEnabled) hooks.openRagSearch?.();
-      else hooks.openGlobalSearch?.();
+      hooks.openGlobalSearch?.();
     },
     // Only the preview / reading pane needs our own find; anywhere else the
     // event must fall through to CodeMirror's (or the Windows plain editor's).
@@ -224,6 +236,36 @@ export function useShortcuts(hooks: Hooks = {}) {
       }
       window.dispatchEvent(
         new CustomEvent('solomd:preview-search', { detail: { paneId: tiles.focusedPaneId } }),
+      );
+    },
+    // #868 — F3 / Shift+F3 step to next / previous match in the active note
+    // across CodeMirror, Windows Plain Editor, and Preview/Reading modes.
+    'editor.findNext': () => {
+      if (
+        (settings.viewMode === 'preview' || settings.viewMode === 'reading') &&
+        tabs.activeTab?.language === 'markdown'
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('solomd:preview-search', { detail: { paneId: tiles.focusedPaneId, step: 1 } }),
+        );
+        return;
+      }
+      window.dispatchEvent(
+        new CustomEvent('solomd:editor-find', { detail: { paneId: tiles.focusedPaneId, step: 1 } }),
+      );
+    },
+    'editor.findPrev': () => {
+      if (
+        (settings.viewMode === 'preview' || settings.viewMode === 'reading') &&
+        tabs.activeTab?.language === 'markdown'
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('solomd:preview-search', { detail: { paneId: tiles.focusedPaneId, step: -1 } }),
+        );
+        return;
+      }
+      window.dispatchEvent(
+        new CustomEvent('solomd:editor-find', { detail: { paneId: tiles.focusedPaneId, step: -1 } }),
       );
     },
     // Opens the same find bar with the caret in the replace field. The
@@ -334,6 +376,12 @@ export function useShortcuts(hooks: Hooks = {}) {
         window.dispatchEvent(new Event('solomd:table-close-request'));
       }
       return;
+    }
+    if (
+      document.querySelector('.excalidraw-overlay, .wb-overlay') ||
+      (e.target instanceof Element && !!e.target.closest('.excalidraw'))
+    ) {
+      if (actionId !== 'file.save') return;
     }
     // A chord CodeMirror's own keymap already handled (it calls
     // preventDefault) belongs to the editor: ⌘⇧Z redoing *and* starting a

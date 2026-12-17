@@ -2,12 +2,22 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { open as openDialog, confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useSettingsStore } from '../stores/settings';
 import { useWorkspaceStore } from '../stores/workspace';
 import { useToastsStore } from '../stores/toasts';
 import { useI18n } from '../i18n';
+import { requestSyncConflictGuard } from '../lib/conflict-warning';
+import AppStoreMobileCard from './AppStoreMobileCard.vue';
+import {
+  SYNC_AUTH_ISSUE_EVENT,
+  classifySyncAuthIssue,
+  clearSyncAuthIssue,
+  getActiveSyncAuthIssue,
+  reportSyncAuthIssue,
+  type SyncAuthGuideIssue,
+} from '../lib/sync-auth-guide';
 
 export type SyncSubTab = 'git' | 'vaults' | 'cloud_api' | 'local_vault' | 'webdav' | 'history';
 
@@ -33,7 +43,86 @@ const workspace = useWorkspaceStore();
 const toasts = useToastsStore();
 const { t } = useI18n();
 
+// #835 — Track active auth / credential / passphrase / missing-folder issue for inline recovery banners
+const activeAuthIssue = ref<SyncAuthGuideIssue | null>(getActiveSyncAuthIssue());
+function onSyncAuthIssueUpdate(ev: Event) {
+  activeAuthIssue.value = (ev as CustomEvent<SyncAuthGuideIssue | null>).detail ?? null;
+}
+function dismissAuthIssue(channel: 'cloud_api' | 'webdav' | 'local_vault') {
+  clearSyncAuthIssue(channel);
+}
+
 const vaultSyncBusyId = ref('');
+
+interface WorkspaceShardInfo {
+  client_id: string;
+  shard_filename: string;
+  local_base_files: number;
+  has_local_base: boolean;
+  protocol_version: number;
+}
+
+const shardInfo = ref<WorkspaceShardInfo | null>(null);
+
+async function refreshShardInfo() {
+  if (!workspace.currentFolder) {
+    shardInfo.value = null;
+    return;
+  }
+  try {
+    shardInfo.value = await invoke<WorkspaceShardInfo>('sync_get_workspace_shard_info', {
+      workspace: workspace.currentFolder,
+    });
+  } catch {
+    shardInfo.value = null;
+  }
+}
+
+watch(
+  () => workspace.currentFolder,
+  () => {
+    void refreshShardInfo();
+  },
+);
+
+function handleSnapshotSavedForShard() {
+  void refreshShardInfo();
+}
+
+function openSyncConflicts() {
+  window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+}
+
+async function confirmPushConflict(msg: string): Promise<boolean> {
+  const isConflict =
+    msg.includes('检测到多端并发修改') ||
+    /concurrent modification/i.test(msg) ||
+    msg.includes('修复性上传已终止') ||
+    msg.includes('检测到云端存在其他设备的较新更新');
+  if (!isConflict) {
+    return false;
+  }
+  const isZh = settings.language === 'zh';
+  const question = isZh
+    ? '是否立即从云端同步下载并处理冲突？'
+    : 'Pull from cloud now to sync latest changes / merge conflicts?';
+  const guarded = await requestSyncConflictGuard({
+    title: isZh ? '同步冲突保护' : 'Sync Conflict Protection',
+    rawMessage: msg,
+    question,
+    okLabel: isZh ? '立即同步下载' : 'Pull Now',
+    cancelLabel: isZh ? '稍后处理' : 'Later',
+    isZh,
+  });
+  if (guarded !== null) return guarded;
+  const promptMsg = `${msg}\n\n${question}`;
+  return confirmDialog(promptMsg, {
+    title: isZh ? '同步冲突保护' : 'Sync Conflict Protection',
+    kind: 'warning',
+    okLabel: isZh ? '立即同步下载' : 'Pull Now',
+    cancelLabel: isZh ? '稍后处理' : 'Later',
+  }).catch(() => window.confirm(promptMsg));
+}
 
 interface SyncProgressPayload {
   channel: 'webdav' | 'local_vault' | 'cloud_api' | string;
@@ -292,10 +381,22 @@ onMounted(async () => {
   vaultPassConfirm.value = settings.cloudVaultPassphrase;
   apiPassInput.value = settings.cloudApiPassphrase;
   apiPassConfirm.value = settings.cloudApiPassphrase;
+  void refreshShardInfo();
+  window.addEventListener('solomd:snapshot-saved', handleSnapshotSavedForShard);
   try {
     unlistenSyncProgress = await listen<SyncProgressPayload>('solomd://sync-progress', (event) => {
       const p = event.payload;
       if (!p) return;
+      if (p.channel === 'sync') {
+        // #636 / #637 — Append conflict/detail messages to any active sync channel
+        // without resetting progress counters or percent.
+        for (const key of ['webdav', 'local_vault', 'cloud_api', 'vaults'] as const) {
+          if (syncProgress[key].active) {
+            appendSyncLog(key, p.message);
+          }
+        }
+        return;
+      }
       const ch = p.channel as 'webdav' | 'local_vault' | 'cloud_api';
       if (ch === 'webdav' || ch === 'local_vault' || ch === 'cloud_api') {
         const target = syncProgress[ch];
@@ -309,7 +410,7 @@ onMounted(async () => {
       }
       if (vaultSyncBusyId.value) {
         const vTarget = syncProgress.vaults;
-        vTarget.percent = Math.max(2, Math.min(100, p.percent || 0));
+        vTarget.percent = Math.max(vTarget.percent, Math.max(2, Math.min(100, p.percent || 0)));
         vTarget.current = p.current || 0;
         vTarget.total = p.total || 0;
         appendSyncLog('vaults', p.message);
@@ -318,6 +419,8 @@ onMounted(async () => {
   } catch {
     unlistenSyncProgress = null;
   }
+  window.addEventListener(SYNC_AUTH_ISSUE_EVENT, onSyncAuthIssueUpdate as EventListener);
+  activeAuthIssue.value = getActiveSyncAuthIssue();
   try {
     detectedCloudDirs.value = await invoke<DetectedCloudDir[]>('cloud_vault_detect_local_dirs');
   } catch {
@@ -326,6 +429,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('solomd:snapshot-saved', handleSnapshotSavedForShard);
+  window.removeEventListener(SYNC_AUTH_ISSUE_EVENT, onSyncAuthIssueUpdate as EventListener);
   if (unlistenSyncProgress) {
     unlistenSyncProgress();
     unlistenSyncProgress = null;
@@ -335,6 +440,7 @@ onBeforeUnmount(() => {
 function applyDetectedCloudDir(dir: string) {
   settings.cloudVaultDir = dir;
   settings.persist();
+  clearSyncAuthIssue('local_vault');
   toasts.success(
     settings.language === 'zh'
       ? `已填入网盘专用目录：${dir}`
@@ -521,6 +627,7 @@ async function pollDeviceAuth() {
     if (res.status === 'ok' && res.access_token) {
       settings.cloudApiToken = res.access_token;
       settings.persist();
+      clearSyncAuthIssue('cloud_api');
       apiStatusKind.value = 'ok';
       apiDeviceCode.value = '';
       toasts.success(res.message);
@@ -567,7 +674,8 @@ function validateApiPassphrase(): boolean {
   return true;
 }
 
-async function pushCloudApi() {
+async function pushCloudApi(repairMissing = false) {
+  const isRepair = repairMissing === true;
   if (!workspace.currentFolder) {
     toasts.warning(t('menubar.openFolder'));
     return;
@@ -578,12 +686,16 @@ async function pushCloudApi() {
   startChannelProgress(
     'cloud_api',
     'push',
-    settings.language === 'zh'
-      ? `准备上传工作区到网盘 (${settings.cloudApiProvider})…`
-      : `Starting upload to cloud drive (${settings.cloudApiProvider})…`,
+    isRepair
+      ? (settings.language === 'zh'
+          ? `🔧 修复性上传：校验云端更新并扫描网盘 (${settings.cloudApiProvider}) 缺失文件…`
+          : `🔧 Repair upload: checking cloud updates & missing files (${settings.cloudApiProvider})…`)
+      : (settings.language === 'zh'
+          ? `准备上传工作区到网盘 (${settings.cloudApiProvider})…`
+          : `Starting upload to cloud drive (${settings.cloudApiProvider})…`),
   );
   try {
-    const res = await invoke<{ uploaded: number; message: string }>('cloud_api_push_workspace', {
+    const res = await invoke<{ uploaded: number; message: string; remote_updates_available?: number }>('cloud_api_push_workspace', {
       workspace: workspace.currentFolder,
       provider: settings.cloudApiProvider,
       accessToken: getEffectiveApiToken(),
@@ -594,21 +706,42 @@ async function pushCloudApi() {
       autoWorkspaceSubdir: settings.cloudApiAutoSubdir,
       categorizeFiles: settings.cloudApiCategorizeFiles,
       maxVersions: settings.syncMaxVersions,
+      repairMissing: isRepair,
+      triggerReason: isRepair ? '设置页手工执行修复性上传' : '设置页手工执行同步上传',
     });
     apiStatusText.value = res.message;
     apiStatusKind.value = 'ok';
+    clearSyncAuthIssue('cloud_api');
     finishChannelProgress('cloud_api', true, `✅ ${res.message}`);
     toasts.success(res.message);
+    if ((res.remote_updates_available ?? 0) > 0) {
+      setTimeout(() => { nextPullTriggerReason = '同步上传后检测变更自动下载'; void pullCloudApi(); }, 80);
+    }
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     apiStatusText.value = msg;
     apiStatusKind.value = 'err';
+    const authIssue = classifySyncAuthIssue('cloud_api', e, settings.cloudApiProvider);
+    if (authIssue) reportSyncAuthIssue(authIssue);
     finishChannelProgress('cloud_api', false, `❌ ${msg}`);
     toasts.error(msg);
+    if (await confirmPushConflict(msg)) {
+      apiPushing.value = false;
+      nextPullTriggerReason = '推送冲突保护确认后立即同步下载';
+      void pullCloudApi();
+      return;
+    }
   } finally {
     apiPushing.value = false;
   }
+}
+
+let nextPullTriggerReason: string | null = null;
+function consumePullTriggerReason(): string {
+  const r = nextPullTriggerReason || '设置页手工执行同步下载';
+  nextPullTriggerReason = null;
+  return r;
 }
 
 async function pullCloudApi() {
@@ -638,17 +771,24 @@ async function pullCloudApi() {
       autoWorkspaceSubdir: settings.cloudApiAutoSubdir,
       categorizeFiles: settings.cloudApiCategorizeFiles,
       maxVersions: settings.syncMaxVersions,
+      triggerReason: consumePullTriggerReason(),
     });
     apiStatusText.value = res.message;
     apiStatusKind.value = 'ok';
+    clearSyncAuthIssue('cloud_api');
     finishChannelProgress('cloud_api', true, `✅ ${res.message}`);
     toasts.success(res.message);
     window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+    if (/(?:冲突|conflict)/i.test(res.message)) {
+      window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+    }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     apiStatusText.value = msg;
     apiStatusKind.value = 'err';
+    const authIssue = classifySyncAuthIssue('cloud_api', e, settings.cloudApiProvider);
+    if (authIssue) reportSyncAuthIssue(authIssue);
     finishChannelProgress('cloud_api', false, `❌ ${msg}`);
     toasts.error(msg);
   } finally {
@@ -659,6 +799,15 @@ async function pullCloudApi() {
 function saveConfig() {
   syncSharedPassphrase();
   settings.persist();
+  // #835 — Updating token/password/passphrase/folder clears stale recovery banners
+  // for the currently visible sync tab so the user gets immediate feedback.
+  if (
+    currentTab.value === 'cloud_api' ||
+    currentTab.value === 'webdav' ||
+    currentTab.value === 'local_vault'
+  ) {
+    clearSyncAuthIssue(currentTab.value);
+  }
 }
 
 function applyPreset(url: string) {
@@ -722,7 +871,8 @@ function validateWebdavPassphrase(): boolean {
   return true;
 }
 
-async function pushWorkspace() {
+async function pushWorkspace(repairMissing = false) {
+  const isRepair = repairMissing === true;
   if (!workspace.currentFolder) {
     toasts.warning(t('menubar.openFolder'));
     return;
@@ -733,12 +883,16 @@ async function pushWorkspace() {
   startChannelProgress(
     'webdav',
     'push',
-    settings.language === 'zh'
-      ? `准备上传工作区到 WebDAV 服务器 (${settings.webdavUrl})…`
-      : `Starting upload to WebDAV server (${settings.webdavUrl})…`,
+    isRepair
+      ? (settings.language === 'zh'
+          ? `🔧 修复性上传：校验 WebDAV (${settings.webdavUrl}) 更新并补齐云端缺失文件…`
+          : `🔧 Repair upload: checking WebDAV (${settings.webdavUrl}) updates & missing files…`)
+      : (settings.language === 'zh'
+          ? `准备上传工作区到 WebDAV 服务器 (${settings.webdavUrl})…`
+          : `Starting upload to WebDAV server (${settings.webdavUrl})…`),
   );
   try {
-    const res = await invoke<{ uploaded: number; message: string }>('webdav_push_workspace', {
+    const res = await invoke<{ uploaded: number; message: string; remote_updates_available?: number }>('webdav_push_workspace', {
       workspace: workspace.currentFolder,
       url: settings.webdavUrl,
       username: settings.webdavUsername,
@@ -749,18 +903,32 @@ async function pushWorkspace() {
       autoWorkspaceSubdir: settings.webdavAutoSubdir,
       categorizeFiles: settings.webdavCategorizeFiles,
       maxVersions: settings.syncMaxVersions,
+      repairMissing: isRepair,
+      triggerReason: isRepair ? '设置页手工执行修复性上传' : '设置页手工执行同步上传',
     });
     statusText.value = res.message;
     statusKind.value = 'ok';
+    clearSyncAuthIssue('webdav');
     finishChannelProgress('webdav', true, `✅ ${res.message}`);
     toasts.success(res.message);
+    if ((res.remote_updates_available ?? 0) > 0) {
+      setTimeout(() => { nextPullTriggerReason = '同步上传后检测变更自动下载'; void pullWorkspace(); }, 80);
+    }
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     statusText.value = msg;
     statusKind.value = 'err';
+    const authIssue = classifySyncAuthIssue('webdav', e);
+    if (authIssue) reportSyncAuthIssue(authIssue);
     finishChannelProgress('webdav', false, `❌ ${msg}`);
     toasts.error(msg);
+    if (await confirmPushConflict(msg)) {
+      pushing.value = false;
+      nextPullTriggerReason = '推送冲突保护确认后立即同步下载';
+      void pullWorkspace();
+      return;
+    }
   } finally {
     pushing.value = false;
   }
@@ -793,17 +961,24 @@ async function pullWorkspace() {
       autoWorkspaceSubdir: settings.webdavAutoSubdir,
       categorizeFiles: settings.webdavCategorizeFiles,
       maxVersions: settings.syncMaxVersions,
+      triggerReason: consumePullTriggerReason(),
     });
     statusText.value = res.message;
     statusKind.value = 'ok';
+    clearSyncAuthIssue('webdav');
     finishChannelProgress('webdav', true, `✅ ${res.message}`);
     toasts.success(res.message);
     window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+    if (/(?:冲突|conflict)/i.test(res.message)) {
+      window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+    }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     statusText.value = msg;
     statusKind.value = 'err';
+    const authIssue = classifySyncAuthIssue('webdav', e);
+    if (authIssue) reportSyncAuthIssue(authIssue);
     finishChannelProgress('webdav', false, `❌ ${msg}`);
     toasts.error(msg);
   } finally {
@@ -858,7 +1033,8 @@ function validateVaultPassphrase(): boolean {
   return true;
 }
 
-async function pushCloudVault() {
+async function pushCloudVault(repairMissing = false) {
+  const isRepair = repairMissing === true;
   if (!workspace.currentFolder) {
     toasts.warning(t('menubar.openFolder'));
     return;
@@ -869,12 +1045,16 @@ async function pushCloudVault() {
   startChannelProgress(
     'local_vault',
     'push',
-    settings.language === 'zh'
-      ? `准备同步工作区到本地网盘目录 (${settings.cloudVaultDir})…`
-      : `Starting sync to local cloud folder (${settings.cloudVaultDir})…`,
+    isRepair
+      ? (settings.language === 'zh'
+          ? `🔧 修复性上传：校验网盘目录 (${settings.cloudVaultDir}) 并补齐缺失文件…`
+          : `🔧 Repair upload: checking cloud folder (${settings.cloudVaultDir}) for missing files…`)
+      : (settings.language === 'zh'
+          ? `准备同步工作区到本地网盘目录 (${settings.cloudVaultDir})…`
+          : `Starting sync to local cloud folder (${settings.cloudVaultDir})…`),
   );
   try {
-    const res = await invoke<{ uploaded: number; message: string }>('cloud_vault_push_workspace', {
+    const res = await invoke<{ uploaded: number; message: string; remote_updates_available?: number }>('cloud_vault_push_workspace', {
       workspace: workspace.currentFolder,
       vaultDir: settings.cloudVaultDir,
       passphrase: settings.cloudVaultPassphrase,
@@ -882,18 +1062,32 @@ async function pushCloudVault() {
       autoWorkspaceSubdir: settings.cloudVaultAutoSubdir,
       categorizeFiles: settings.cloudVaultCategorizeFiles,
       maxVersions: settings.syncMaxVersions,
+      repairMissing: isRepair,
+      triggerReason: isRepair ? '设置页手工执行修复性上传' : '设置页手工执行同步上传',
     });
     vaultStatusText.value = res.message;
     vaultStatusKind.value = 'ok';
+    clearSyncAuthIssue('local_vault');
     finishChannelProgress('local_vault', true, `✅ ${res.message}`);
     toasts.success(res.message);
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+    if ((res.remote_updates_available ?? 0) > 0) {
+      setTimeout(() => { nextPullTriggerReason = '同步上传后检测变更自动下载'; void pullCloudVault(); }, 80);
+    }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     vaultStatusText.value = msg;
     vaultStatusKind.value = 'err';
+    const authIssue = classifySyncAuthIssue('local_vault', e);
+    if (authIssue) reportSyncAuthIssue(authIssue);
     finishChannelProgress('local_vault', false, `❌ ${msg}`);
     toasts.error(msg);
+    if (await confirmPushConflict(msg)) {
+      vaultPushing.value = false;
+      nextPullTriggerReason = '推送冲突保护确认后立即同步下载';
+      void pullCloudVault();
+      return;
+    }
   } finally {
     vaultPushing.value = false;
   }
@@ -923,17 +1117,24 @@ async function pullCloudVault() {
       autoWorkspaceSubdir: settings.cloudVaultAutoSubdir,
       categorizeFiles: settings.cloudVaultCategorizeFiles,
       maxVersions: settings.syncMaxVersions,
+      triggerReason: consumePullTriggerReason(),
     });
     vaultStatusText.value = res.message;
     vaultStatusKind.value = 'ok';
+    clearSyncAuthIssue('local_vault');
     finishChannelProgress('local_vault', true, `✅ ${res.message}`);
     toasts.success(res.message);
     window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+    if (/(?:冲突|conflict)/i.test(res.message)) {
+      window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+    }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     vaultStatusText.value = msg;
     vaultStatusKind.value = 'err';
+    const authIssue = classifySyncAuthIssue('local_vault', e);
+    if (authIssue) reportSyncAuthIssue(authIssue);
     finishChannelProgress('local_vault', false, `❌ ${msg}`);
     toasts.error(msg);
   } finally {
@@ -944,6 +1145,33 @@ async function pullCloudVault() {
 
 <template>
   <section class="settings__section webdav-sync">
+    <div
+      v-if="workspace.currentFolder"
+      class="webdav-sync__topbar"
+    >
+      <div
+        v-if="shardInfo"
+        class="webdav-sync__shard-pill"
+        :title="t('syncShard.tooltip', { shard: shardInfo.shard_filename })"
+      >
+        <span class="webdav-sync__shard-badge">⚡ {{ t('syncShard.badge') }}</span>
+        <span class="webdav-sync__shard-sep">·</span>
+        <span class="webdav-sync__shard-label">{{ t('syncShard.shardLabel') }}:</span>
+        <code class="webdav-sync__shard-code">{{ shardInfo.shard_filename }}</code>
+        <span v-if="shardInfo.has_local_base" class="webdav-sync__shard-count">
+          ({{ t('syncShard.trackedFiles', { count: shardInfo.local_base_files }) }})
+        </span>
+      </div>
+      <div v-else />
+      <button
+        type="button"
+        class="settings__btn-secondary"
+        style="font-size: 12px; padding: 4px 10px; flex-shrink: 0;"
+        @click="openSyncConflicts"
+      >
+        {{ settings.language === 'zh' ? '冲突与快照管理…' : 'Conflict & Snapshot Manager…' }}
+      </button>
+    </div>
     <!-- ==================== 笔记库管理 (#531) ==================== -->
     <div v-show="searching || currentTab === 'vaults'" class="webdav-sync__panel">
       <h4 class="settings__heading">
@@ -1070,6 +1298,14 @@ async function pullCloudVault() {
               {{ syncProgress.vaults.current }} / {{ syncProgress.vaults.total }} ·
             </template>
             {{ syncProgress.vaults.percent }}%
+            <button
+              type="button"
+              class="btn-secondary"
+              style="margin-left: 8px; padding: 2px 8px; font-size: 11px;"
+              @click="openSyncConflicts"
+            >
+              {{ settings.language === 'zh' ? '冲突管理…' : 'Conflicts…' }}
+            </button>
           </span>
         </div>
         <div class="webdav-sync__progress-track">
@@ -1092,6 +1328,25 @@ async function pullCloudVault() {
       <h4 class="settings__heading">
         {{ settings.language === 'zh' ? 'WebDAV 同步' : 'WebDAV Sync' }}
       </h4>
+      <div
+        v-if="activeAuthIssue && activeAuthIssue.channel === 'webdav'"
+        class="webdav-sync__auth-guide"
+        role="alert"
+      >
+        <div class="webdav-sync__auth-guide-head">
+          <strong>⚠ {{ settings.language === 'zh' ? activeAuthIssue.titleZh : activeAuthIssue.titleEn }}</strong>
+          <button
+            type="button"
+            class="webdav-sync__auth-guide-dismiss"
+            @click="dismissAuthIssue('webdav')"
+          >
+            {{ settings.language === 'zh' ? '知道了' : 'Dismiss' }}
+          </button>
+        </div>
+        <p class="webdav-sync__auth-guide-desc">
+          {{ settings.language === 'zh' ? activeAuthIssue.detailZh : activeAuthIssue.detailEn }}
+        </p>
+      </div>
       <div class="webdav-sync__info-banner">
         <strong>{{ settings.language === 'zh' ? '说明：' : 'Note: ' }}</strong>
         {{
@@ -1165,8 +1420,8 @@ async function pullCloudVault() {
           :class="{ 'webdav-sync__check-item--disabled': !settings.webdavEnabled }"
           :title="
             settings.language === 'zh'
-              ? '保持子目录结构，并将根目录散落文件自动分门别类 (笔记文档 / 图片素材 / 文献附件)'
-              : 'Preserve subfolder structure and auto-categorize root files (Notes / Images / References)'
+              ? '勾选后会将根目录散落文件自动归类至 笔记文档 / 图片素材 / 文献附件；不勾选则完全按本地目录 1:1 同步'
+              : 'Auto-categorize root files into Notes / Images / References; uncheck to keep exact 1:1 local directory structure'
           "
         >
           <input
@@ -1176,7 +1431,7 @@ async function pullCloudVault() {
             @change="saveConfig"
           />
           <span class="webdav-sync__check-label">
-            {{ settings.language === 'zh' ? '保持目录结构' : 'Keep Directory Structure' }}
+            {{ settings.language === 'zh' ? '根目录文件自动分类' : 'Auto-categorize Root Files' }}
           </span>
         </label>
 
@@ -1341,12 +1596,27 @@ async function pullCloudVault() {
             type="button"
             class="settings__btn-secondary"
             :disabled="pushing || !settings.webdavUrl"
-            @click="pushWorkspace"
+            @click="pushWorkspace(false)"
           >
             {{
               pushing
                 ? (settings.language === 'zh' ? '上传中…' : 'Uploading…')
                 : (settings.language === 'zh' ? '上传到 WebDAV 服务器' : 'Upload to WebDAV Server')
+            }}
+          </button>
+          <button
+            type="button"
+            class="settings__btn-secondary"
+            :disabled="pushing || pulling || !settings.webdavUrl"
+            :title="
+              settings.language === 'zh'
+                ? '先检查云端是否有其他设备较新更新；确认无冲突后比对云端实际文件并补齐被误删的缺失文件'
+                : 'Checks for newer remote updates first, then re-uploads any local files missing on WebDAV'
+            "
+            @click="pushWorkspace(true)"
+          >
+            {{
+              settings.language === 'zh' ? '🔧 修复性上传（补齐云端缺失）' : '🔧 Repair Upload (Fill Missing)'
             }}
           </button>
           <button
@@ -1420,6 +1690,25 @@ async function pullCloudVault() {
             : 'Personal Cloud Drive Local Sync Folder'
         }}
       </h4>
+      <div
+        v-if="activeAuthIssue && activeAuthIssue.channel === 'local_vault'"
+        class="webdav-sync__auth-guide"
+        role="alert"
+      >
+        <div class="webdav-sync__auth-guide-head">
+          <strong>⚠ {{ settings.language === 'zh' ? activeAuthIssue.titleZh : activeAuthIssue.titleEn }}</strong>
+          <button
+            type="button"
+            class="webdav-sync__auth-guide-dismiss"
+            @click="dismissAuthIssue('local_vault')"
+          >
+            {{ settings.language === 'zh' ? '知道了' : 'Dismiss' }}
+          </button>
+        </div>
+        <p class="webdav-sync__auth-guide-desc">
+          {{ settings.language === 'zh' ? activeAuthIssue.detailZh : activeAuthIssue.detailEn }}
+        </p>
+      </div>
       <div class="webdav-sync__info-banner">
         <strong>{{ settings.language === 'zh' ? '说明：' : 'Note: ' }}</strong>
         {{
@@ -1477,7 +1766,7 @@ async function pullCloudVault() {
             @change="saveConfig"
           />
           <span class="webdav-sync__check-label">
-            {{ settings.language === 'zh' ? '保持目录结构' : 'Keep Directory Structure' }}
+            {{ settings.language === 'zh' ? '根目录文件自动分类' : 'Auto-categorize Root Files' }}
           </span>
         </label>
 
@@ -1610,12 +1899,27 @@ async function pullCloudVault() {
           type="button"
           class="settings__btn-secondary"
           :disabled="vaultPushing || !settings.cloudVaultDir"
-          @click="pushCloudVault"
+          @click="pushCloudVault(false)"
         >
           {{
             vaultPushing
               ? (settings.language === 'zh' ? '正在同步到网盘目录…' : 'Syncing…')
               : (settings.language === 'zh' ? '上传到网盘同步目录' : 'Sync to Cloud Folder')
+          }}
+        </button>
+        <button
+          type="button"
+          class="settings__btn-secondary"
+          :disabled="vaultPushing || vaultPulling || !settings.cloudVaultDir"
+          :title="
+            settings.language === 'zh'
+              ? '先检查云端是否有其他设备较新更新；确认无冲突后扫描网盘目录并补齐缺失文件'
+              : 'Checks for newer remote updates first, then re-uploads any local files missing in the cloud folder'
+          "
+          @click="pushCloudVault(true)"
+        >
+          {{
+            settings.language === 'zh' ? '🔧 修复性上传（补齐缺失）' : '🔧 Repair Upload (Fill Missing)'
           }}
         </button>
         <button
@@ -1688,6 +1992,41 @@ async function pullCloudVault() {
             : 'Direct Cloud Drive & Object Storage API'
         }}
       </h4>
+      <div
+        v-if="activeAuthIssue && activeAuthIssue.channel === 'cloud_api'"
+        class="webdav-sync__auth-guide"
+        role="alert"
+      >
+        <div class="webdav-sync__auth-guide-head">
+          <strong>⚠ {{ settings.language === 'zh' ? activeAuthIssue.titleZh : activeAuthIssue.titleEn }}</strong>
+          <button
+            type="button"
+            class="webdav-sync__auth-guide-dismiss"
+            @click="dismissAuthIssue('cloud_api')"
+          >
+            {{ settings.language === 'zh' ? '知道了' : 'Dismiss' }}
+          </button>
+        </div>
+        <p class="webdav-sync__auth-guide-desc">
+          {{ settings.language === 'zh' ? activeAuthIssue.detailZh : activeAuthIssue.detailEn }}
+        </p>
+        <div
+          v-if="activeAuthIssue.kind === 'oauth_expired' && settings.cloudApiProvider !== 'r2'"
+          class="webdav-sync__auth-guide-actions"
+        >
+          <button
+            type="button"
+            class="settings__btn-primary"
+            @click="openQuickBrowserAuth"
+          >
+            {{
+              settings.language === 'zh'
+                ? '🚀 立即重新授权登录'
+                : '🚀 Re-authorize in Browser Now'
+            }}
+          </button>
+        </div>
+      </div>
       <div class="webdav-sync__info-banner">
         <strong>{{ settings.language === 'zh' ? '说明：' : 'Note: ' }}</strong>
         {{
@@ -1817,7 +2156,7 @@ async function pullCloudVault() {
             @change="saveConfig"
           />
           <span class="webdav-sync__check-label">
-            {{ settings.language === 'zh' ? '保持目录结构' : 'Keep Directory Structure' }}
+            {{ settings.language === 'zh' ? '根目录文件自动分类' : 'Auto-categorize Root Files' }}
           </span>
         </label>
 
@@ -2083,12 +2422,27 @@ async function pullCloudVault() {
           type="button"
           class="settings__btn-secondary"
           :disabled="apiPushing || !getEffectiveApiToken()"
-          @click="pushCloudApi"
+          @click="pushCloudApi(false)"
         >
           {{
             apiPushing
               ? (settings.language === 'zh' ? '正在上传到网盘…' : 'Uploading…')
               : (settings.language === 'zh' ? '上传到网盘服务器' : 'Upload to Cloud Drive')
+          }}
+        </button>
+        <button
+          type="button"
+          class="settings__btn-secondary"
+          :disabled="apiPushing || apiPulling || !getEffectiveApiToken() || settings.cloudApiSyncMode === 'bundle'"
+          :title="
+            settings.language === 'zh'
+              ? '先检查云端同步清单是否存在其他设备的较新更新；确认无更新后扫描网盘实际文件并补齐被直接删除的缺失文件'
+              : 'Checks remote manifest for newer updates first, then scans live cloud files and re-uploads missing ones'
+          "
+          @click="pushCloudApi(true)"
+        >
+          {{
+            settings.language === 'zh' ? '🔧 修复性上传（补齐云端缺失）' : '🔧 Repair Upload (Fill Missing)'
           }}
         </button>
         <button
@@ -2227,6 +2581,8 @@ async function pullCloudVault() {
         </button>
       </div>
     </div>
+
+    <AppStoreMobileCard />
   </section>
 </template>
 
@@ -2464,5 +2820,88 @@ async function pullCloudVault() {
 }
 .webdav-sync__log-line {
   word-break: break-all;
+}
+.webdav-sync__topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.webdav-sync__shard-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary, rgba(127, 127, 127, 0.08));
+  font-size: 11px;
+  color: var(--text-muted);
+  max-width: 100%;
+}
+.webdav-sync__shard-badge {
+  font-weight: 600;
+  color: var(--accent, #3b82f6);
+}
+.webdav-sync__shard-sep {
+  opacity: 0.5;
+}
+.webdav-sync__shard-code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text);
+  background: rgba(127, 127, 127, 0.12);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.webdav-sync__shard-count {
+  opacity: 0.85;
+}
+.webdav-sync__auth-guide {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #d97706 48%, transparent);
+  background: color-mix(in srgb, #f59e0b 12%, var(--bg));
+  color: var(--text);
+}
+.webdav-sync__auth-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: #b45309;
+}
+:root[data-theme-family='dark'] .webdav-sync__auth-guide-head {
+  color: #fbbf24;
+}
+.webdav-sync__auth-guide-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-2, var(--text));
+}
+.webdav-sync__auth-guide-actions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.webdav-sync__auth-guide-dismiss {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.webdav-sync__auth-guide-dismiss:hover {
+  color: var(--text);
 }
 </style>

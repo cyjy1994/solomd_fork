@@ -221,16 +221,56 @@ export function cmThemeFor(theme: Theme, customTheme = false): Extension {
  */
 export function activeLineExtension(on: boolean): Extension {
   if (!on) return [];
+  // #791 — Paint the active-line tint via a top-anchored linear-gradient whose
+  // height excludes `--cm-line-para-pad` (the bottom paragraph-spacing padding
+  // applied to non-blank-followed lines in Live Edit). This keeps every line's
+  // highlight bar height identical whether or not a blank line follows, and
+  // keeps the text vertically centered inside the highlight bar.
+  const lightTint =
+    'var(--active-line-bg, color-mix(in srgb, #f48fb1 24%, color-mix(in srgb, var(--accent) 10%, transparent)))';
+  const darkTint =
+    'var(--active-line-bg, color-mix(in srgb, #f48fb1 16%, color-mix(in srgb, var(--accent) 14%, transparent)))';
   return EditorView.theme({
-    '.cm-content .cm-line.cm-activeLine': {
-      backgroundColor:
-        'var(--active-line-bg, color-mix(in srgb, #f48fb1 24%, color-mix(in srgb, var(--accent) 10%, transparent)))',
-      borderRadius: '3px',
+    '.cm-content': {
+      isolation: 'isolate',
     },
-    '&.cm-dark .cm-content .cm-line.cm-activeLine': {
-      backgroundColor:
-        'var(--active-line-bg, color-mix(in srgb, #f48fb1 16%, color-mix(in srgb, var(--accent) 14%, transparent)))',
-      borderRadius: '3px',
+    // #791 / #871 — Use a positioned `::after` pill (`top: 0; bottom: var(--cm-line-para-pad, 0px)`)
+    // with `z-index: -1` on prose/list/heading lines so ALL FOUR corners keep true
+    // anti-aliased `border-radius: 4px` even when `--cm-line-para-pad` > 0 (whereas a
+    // `background-size` clipped `linear-gradient` had sharp unrounded bottom corners),
+    // while staying strictly behind text even for opaque custom active-line colors.
+    '.cm-content .cm-line:not(.cm-md-fenced-line):not(.cm-md-callout-line).cm-activeLine': {
+      position: 'relative',
+      backgroundColor: 'transparent',
+    },
+    '.cm-content .cm-line:not(.cm-md-fenced-line):not(.cm-md-callout-line).cm-activeLine::after': {
+      content: '""',
+      position: 'absolute',
+      left: '0',
+      right: '0',
+      top: '0',
+      bottom: 'var(--cm-line-para-pad, 0px)',
+      borderRadius: '4px',
+      backgroundColor: lightTint,
+      pointerEvents: 'none',
+      zIndex: '-1',
+    },
+    '&.cm-dark .cm-content .cm-line:not(.cm-md-fenced-line):not(.cm-md-callout-line).cm-activeLine::after': {
+      backgroundColor: darkTint,
+    },
+    // Lines that carry their own opaque card `backgroundColor` (`.cm-md-fenced-line`,
+    // `.cm-md-callout-line`) overlay the active-line tint via `backgroundImage`.
+    '.cm-content .cm-line.cm-md-fenced-line.cm-activeLine, .cm-content .cm-line.cm-md-callout-line.cm-activeLine': {
+      backgroundImage: `linear-gradient(${lightTint}, ${lightTint})`,
+      backgroundRepeat: 'no-repeat',
+      backgroundPosition: 'top left',
+      backgroundSize: '100% calc(100% - var(--cm-line-para-pad, 0px))',
+    },
+    '&.cm-dark .cm-content .cm-line.cm-md-fenced-line.cm-activeLine, &.cm-dark .cm-content .cm-line.cm-md-callout-line.cm-activeLine': {
+      backgroundImage: `linear-gradient(${darkTint}, ${darkTint})`,
+      backgroundRepeat: 'no-repeat',
+      backgroundPosition: 'top left',
+      backgroundSize: '100% calc(100% - var(--cm-line-para-pad, 0px))',
     },
   });
 }

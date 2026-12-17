@@ -5,6 +5,12 @@
  */
 
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import {
+  getCachedRemoteImageUrl,
+  installRemoteImageCache,
+  isRemoteHttpImageUrl,
+  warmRemoteImage,
+} from './remote-image-cache';
 
 /**
  * Normalize a filesystem path so `convertFileSrc` produces a URL the
@@ -16,6 +22,14 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 export function normalizePath(p: string): string {
   if (!p) return p;
   let s = p.replace(/\\/g, '/');
+  // #814 — Strip Windows extended-length verbatim path prefixes (`\\?\C:\...`
+  // or `\\?\UNC\server\share\...`) so `convertFileSrc` and `read_binary_file`
+  // receive standard Windows drive / UNC paths instead of broken `//?/C:/...`.
+  if (/^\/\/\?\/UNC\//i.test(s)) {
+    s = '//' + s.slice('//?/UNC/'.length);
+  } else if (/^\/\/\?\/[a-zA-Z]:\//.test(s)) {
+    s = s.slice('//?/'.length);
+  }
   if (s.startsWith('saf:')) {
     const rest = s.slice(4);
     const colonIdx = rest.indexOf(':');
@@ -115,6 +129,16 @@ export function isLocalSvgPath(value: string): boolean {
   return /\.svg$/i.test(stripLocalImageUrlSuffix(value));
 }
 
+/**
+ * #814 — True when `value` points to a local filesystem / SAF image that can be
+ * read via Tauri IPC if the WebView `asset://` / `http://asset.localhost` load fails.
+ */
+export function isLocalImagePath(value: string): boolean {
+  if (!value || /^(https?|data|blob|asset|tauri):/i.test(value)) return false;
+  if (value.startsWith('saf:') || isAndroidSharedStoragePath(value)) return true;
+  return imageMimeForPath(value) !== null;
+}
+
 export function svgTextToDataUrl(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
@@ -124,6 +148,19 @@ const TRANSPARENT_PIXEL =
 
 /** In-memory cache of resolved SAF image data URLs (`saf:...` → `data:image/...;base64,...`). */
 const safImageDataUrlCache = new Map<string, string>();
+/** #814 — Bounded LRU cache for desktop local image IPC fallback data URLs. */
+const localImageDataUrlCache = new Map<string, string>();
+const LOCAL_IMAGE_CACHE_MAX = 64;
+
+function rememberLocalImageDataUrl(key: string, dataUrl: string): void {
+  if (localImageDataUrlCache.has(key)) {
+    localImageDataUrlCache.delete(key);
+  } else if (localImageDataUrlCache.size >= LOCAL_IMAGE_CACHE_MAX) {
+    const oldest = localImageDataUrlCache.keys().next().value;
+    if (oldest !== undefined) localImageDataUrlCache.delete(oldest);
+  }
+  localImageDataUrlCache.set(key, dataUrl);
+}
 
 function isAndroidSharedStoragePath(p: string): boolean {
   return /^\/(?:storage\/emulated\/0|sdcard)\//i.test(p);
@@ -144,6 +181,161 @@ function activeSafTreeUri(): string | null {
   } catch {
     return null;
   }
+}
+
+function activeWorkspaceFolder(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem('solomd.workspace.v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { currentFolder?: unknown };
+    if (typeof parsed.currentFolder === 'string' && parsed.currentFolder && !parsed.currentFolder.startsWith('saf:')) {
+      return parsed.currentFolder;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * #768 — Detect Obsidian vault-root-relative embeds such as
+ * `![[Netdisk AI Notes Importer/attachments/pic.jpg]]` inside a note located at
+ * `.../Obsidian Vault/Netdisk AI Notes Importer/note.md`.
+ *
+ * When `relSrc` has >= 2 segments (not starting with `./` or `../`) and its
+ * leading `k` folder segments match the trailing `k` folder segments of `baseDir`,
+ * strip the duplicated trailing segments from `baseDir` so the joined path doesn't
+ * double the folder name (`.../Folder/Folder/attachments/pic.jpg`).
+ */
+export function stripOverlappingTrailingSegments(baseDir: string, relSrc: string): string | null {
+  const normBase = baseDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normRel = relSrc.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normBase || !normRel || normRel.startsWith('./') || normRel.startsWith('../')) return null;
+
+  const relSegs = normRel.split('/').filter(Boolean);
+  if (relSegs.length < 2) return null;
+
+  const isWin = /^[a-zA-Z]:/.test(normBase);
+  const drivePrefix = isWin ? normBase.slice(0, 2) : normBase.startsWith('/') ? '/' : '';
+  const baseBody = isWin
+    ? normBase.slice(2).replace(/^\/+/, '')
+    : normBase.replace(/^\/+/, '');
+  const baseSegs = baseBody.split('/').filter(Boolean);
+  if (baseSegs.length === 0) return null;
+
+  const eq = (a: string, b: string) => (isWin ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const maxOverlap = Math.min(baseSegs.length, relSegs.length - 1);
+  for (let k = maxOverlap; k >= 1; k--) {
+    let matched = true;
+    for (let i = 0; i < k; i++) {
+      if (!eq(baseSegs[baseSegs.length - k + i], relSegs[i])) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      const kept = baseSegs.slice(0, baseSegs.length - k);
+      const prefix = isWin
+        ? kept.length > 0
+          ? `${drivePrefix}/${kept.join('/')}`
+          : drivePrefix
+        : kept.length > 0
+          ? `${drivePrefix}${kept.join('/')}`
+          : drivePrefix;
+      return prefix ? `${prefix}/${normRel}` : normRel;
+    }
+  }
+  return null;
+}
+
+/**
+ * #768 — Compute ordered fallback local paths for an Obsidian-style vault-root-relative
+ * or workspace-relative image path when the primary note-relative path 404s.
+ */
+export function resolveImageFallbackPaths(
+  src: string,
+  imageRoot: string | null,
+  filePath?: string,
+  workspaceFolderOverride?: string | null,
+): string[] {
+  if (!src || /^(https?|data|blob|asset|tauri):/i.test(src)) return [];
+  if (filePath && filePath.startsWith('saf:')) return [];
+  const p = cleanLocalImageSrc(src);
+  const isAbsolute = p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('saf:');
+  if (isAbsolute || !filePath) return [];
+
+  const primary = resolveImagePath(src, imageRoot, filePath);
+  const candidates: string[] = [];
+  const seen = new Set<string>([primary.toLowerCase()]);
+  const add = (raw: string) => {
+    const norm = normalizePath(raw);
+    const key = norm.toLowerCase();
+    if (!norm || seen.has(key)) return;
+    seen.add(key);
+    candidates.push(norm);
+  };
+
+  const noteDir = filePath.replace(/[\\/][^\\/]*$/, '');
+  if (!noteDir || noteDir === filePath) return [];
+
+  // 1. Always keep the literal noteDir + '/' + p as fallback:
+  //    - #768: when primary deduplicated an overlapping trailing prefix, in case a
+  //      genuine `Folder/Folder/img.png` exists;
+  //    - #814: when `imageRoot` / `typora-root-url` is set, an explicit `./img.png`
+  //      stored beside the note still resolves if absent from `imageRoot`.
+  add(`${noteDir}/${p}`);
+
+  // 2. Skip ancestor/vault fallbacks for explicit relative prefixes (`./`, `../`).
+  const normP = p.replace(/\\/g, '/');
+  if (normP.startsWith('./') || normP.startsWith('../')) {
+    return candidates;
+  }
+
+  // 3. Vault-root-relative (Obsidian default for sibling folders like `attachments/x.jpg`).
+  const wsRoot = workspaceFolderOverride !== undefined ? workspaceFolderOverride : activeWorkspaceFolder();
+  if (wsRoot) {
+    const normWs = wsRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+    const normNote = noteDir.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (normNote.toLowerCase().startsWith(normWs.toLowerCase() + '/')) {
+      add(`${normWs}/${normP}`);
+    }
+  }
+
+  // 4. For folder-prefixed relative paths (e.g. `attachments/pic.jpg` or
+  // `SubFolder/attachments/pic.jpg`), walk up to 3 ancestor directories above
+  // `noteDir` so opening a standalone `.md` file from inside an Obsidian vault
+  // still resolves vault-root-relative embeds even without an open workspace.
+  if (normP.includes('/')) {
+    let cur = noteDir.replace(/\\/g, '/').replace(/\/+$/, '');
+    for (let depth = 0; depth < 3; depth++) {
+      const slash = cur.lastIndexOf('/');
+      if (slash <= 0) break;
+      const parent = cur.slice(0, slash);
+      // Stop at bare Windows drive root (`C:`)
+      if (/^[a-zA-Z]:$/.test(parent)) break;
+      add(`${parent}/${normP}`);
+      cur = parent;
+    }
+  }
+
+  return candidates;
+}
+
+export function resolveImageFallbackSrcs(
+  src: string,
+  imageRoot: string | null,
+  filePath?: string,
+): string[] {
+  return resolveImageFallbackPaths(src, imageRoot, filePath)
+    .map((fp) => {
+      try {
+        return convertFileSrc(fp);
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean);
 }
 
 /**
@@ -207,6 +399,15 @@ export function resolveImagePath(
     }
     if (!base && filePath) {
       base = filePath.replace(/[\\/][^\\/]*$/, '');
+      const deduped = stripOverlappingTrailingSegments(base, p);
+      if (deduped) {
+        return normalizePath(deduped);
+      }
+    }
+    // #814 — For unsaved tabs inside an open workspace, fall back to the active
+    // workspace root so `./xxx.png` still resolves to a real local path.
+    if (!base && !filePath) {
+      base = activeWorkspaceFolder();
     }
     if (base) {
       p = base + '/' + p;
@@ -227,11 +428,21 @@ export function resolveImageSrc(
   filePath?: string,
 ): string {
   const resolved = resolveImagePath(src, imageRoot, filePath);
-  // If it's still a remote/data/blob URL, return as-is
+  // #754 — Serve already-cached remote http(s) images from memory blob URLs
+  // so tab switches never re-fetch over the network (and still work offline).
+  if (isRemoteHttpImageUrl(resolved)) {
+    const cached = getCachedRemoteImageUrl(resolved);
+    if (cached) return cached;
+    void warmRemoteImage(resolved);
+    return resolved;
+  }
+  // If it's still a data/blob/asset URL, return as-is
   if (/^(https?|data|blob|asset|tauri):/i.test(resolved)) return resolved;
   if (resolved.startsWith('saf:')) {
     return safImageDataUrlCache.get(resolved) ?? TRANSPARENT_PIXEL;
   }
+  const cachedLocal = localImageDataUrlCache.get(resolved);
+  if (cachedLocal) return cachedLocal;
   try {
     return convertFileSrc(resolved);
   } catch {
@@ -257,6 +468,10 @@ export function resolveImageSrcWithMeta(
       localPath,
     };
   }
+  const cachedLocal = localImageDataUrlCache.get(localPath);
+  if (cachedLocal) {
+    return { src: cachedLocal, localPath };
+  }
   try {
     return { src: convertFileSrc(localPath), localPath };
   } catch {
@@ -269,7 +484,9 @@ export function rewriteImageUrls(
   rawHtml: string,
   imageRoot: string | null,
   filePath?: string,
+  opts?: { useRemoteCache?: boolean },
 ): string {
+  const useRemoteCache = opts?.useRemoteCache === true;
   return rawHtml.replace(
     /(<img[^>]*\bsrc=)(["'])([^"']*)\2/gi,
     (_match, prefix: string, q: string, src: string) => {
@@ -278,19 +495,56 @@ export function rewriteImageUrls(
       // `%25E6…` — a double-encoded path that 404s, so images under a Chinese
       // (or space-containing) folder never load (顾河 report, Typora `./images/
       // <笔记名>/` paths). Decode the local path first so it's encoded exactly
-      // once — mirroring rewriteLinkUrls. Remote/data/asset URLs are left alone.
+      // once — mirroring rewriteLinkUrls. Remote/data/asset URLs are left alone
+      // unless live UI caching (`useRemoteCache: true`, #754) is opted in.
       if (!src || /^(https?|data|blob|asset|tauri):/i.test(src)) {
+        if (useRemoteCache && isRemoteHttpImageUrl(src)) {
+          const decoded = decodeHtmlAttr(src);
+          const cached = getCachedRemoteImageUrl(decoded);
+          const remotePrefix = prefix.replace(
+            /^<img\b/i,
+            `<img data-solomd-remote-src="${encodeHtmlAttr(decoded)}"`,
+          );
+          if (cached) {
+            return `${remotePrefix}${q}${cached}${q}`;
+          }
+          void warmRemoteImage(decoded);
+          return `${remotePrefix}${q}${src}${q}`;
+        }
         return `${prefix}${q}${src}${q}`;
       }
       const resolved = resolveImageSrcWithMeta(src, imageRoot, filePath);
+      const fallbackPaths = resolveImageFallbackPaths(src, imageRoot, filePath);
+      const fallbackUrls = fallbackPaths
+        .map((fp) => {
+          try {
+            return convertFileSrc(fp);
+          } catch {
+            return '';
+          }
+        })
+        .filter(Boolean);
       const needsLocalSrcAttr =
-        !!resolved.localPath &&
-        (isLocalSvgPath(resolved.localPath) ||
-          resolved.localPath.startsWith('saf:') ||
-          isAndroidSharedStoragePath(resolved.localPath));
-      const nextPrefix = needsLocalSrcAttr && resolved.localPath
-        ? prefix.replace(/^<img\b/i, `<img data-solomd-local-src="${encodeHtmlAttr(resolved.localPath)}"`)
-        : prefix;
+        !!resolved.localPath && isLocalImagePath(resolved.localPath);
+      let nextPrefix = prefix;
+      if (needsLocalSrcAttr && resolved.localPath) {
+        nextPrefix = nextPrefix.replace(
+          /^<img\b/i,
+          `<img data-solomd-local-src="${encodeHtmlAttr(resolved.localPath)}"`,
+        );
+      }
+      if (fallbackPaths.length > 0) {
+        nextPrefix = nextPrefix.replace(
+          /^<img\b/i,
+          `<img data-solomd-fallback-paths="${encodeHtmlAttr(JSON.stringify(fallbackPaths))}"`,
+        );
+      }
+      if (fallbackUrls.length > 0) {
+        nextPrefix = nextPrefix.replace(
+          /^<img\b/i,
+          `<img data-solomd-fallbacks="${encodeHtmlAttr(JSON.stringify(fallbackUrls))}"`,
+        );
+      }
       return `${nextPrefix}${q}${resolved.src}${q}`;
     },
   );
@@ -456,9 +710,17 @@ export async function inlineLocalImages(
     const cached = cache.get(path);
     if (cached !== undefined) return cached;
 
-    const mime = imageMimeForPath(path);
-    const bytes = mime ? await readBytes(path) : null;
-    const url = mime && bytes && bytes.length ? `data:${mime};base64,${bytesToBase64(bytes)}` : null;
+    const candidates = [path, ...resolveImageFallbackPaths(src, imageRoot, filePath)];
+    let url: string | null = null;
+    for (const cand of candidates) {
+      const mime = imageMimeForPath(cand);
+      if (!mime) continue;
+      const bytes = await readBytes(cand);
+      if (bytes && bytes.length) {
+        url = `data:${mime};base64,${bytesToBase64(bytes)}`;
+        break;
+      }
+    }
     cache.set(path, url);
     return url;
   };
@@ -476,47 +738,117 @@ export async function inlineLocalImages(
   return out + rawHtml.slice(cursor);
 }
 
-export function installSvgImageFallbacks(root: ParentNode): void {
-  const images = root.querySelectorAll<HTMLImageElement>('img[data-solomd-local-src]');
-  for (const img of Array.from(images)) {
-    if (img.dataset.solomdSvgFallbackBound === '1') continue;
-    const path = img.dataset.solomdLocalSrc || '';
-    if (!path) continue;
-    const isSaf = path.startsWith('saf:');
-    const isAndroidStorage = isAndroidSharedStoragePath(path);
-    const isSvg = isLocalSvgPath(path);
-    if (!isSaf && !isAndroidStorage && !isSvg) continue;
-    img.dataset.solomdSvgFallbackBound = '1';
+/**
+ * #814 — Read a local image (PNG/JPG/WEBP/GIF/SVG/etc.) through Tauri IPC
+ * (`read_binary_file` / `read_file` / `saf_read_base64`) as a `data:` URL when
+ * the WebView `asset://` / `http://asset.localhost` request fails (e.g. Windows
+ * system proxy/VPN intercepting `asset.localhost`, UNC paths, or special chars).
+ */
+export async function loadLocalImageDataUrl(
+  paths: string | string[],
+  readBytes: BinaryReader = readBinaryViaTauri,
+): Promise<string | null> {
+  const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+  for (const rawPath of list) {
+    const cleanPath = stripLocalImageUrlSuffix(rawPath);
+    if (!cleanPath || /^(https?|data|blob|asset|tauri):/i.test(cleanPath)) continue;
+    const cached = localImageDataUrlCache.get(cleanPath);
+    if (cached) return cached;
+    if (cleanPath.startsWith('saf:') || isAndroidSharedStoragePath(cleanPath)) {
+      const safUrl = await loadSafImageDataUrl(cleanPath);
+      if (safUrl) return safUrl;
+    }
+    if (isLocalSvgPath(cleanPath) && readBytes === readBinaryViaTauri) {
+      const svgUrl = await loadLocalSvgDataUrl(cleanPath);
+      if (svgUrl) {
+        rememberLocalImageDataUrl(cleanPath, svgUrl);
+        return svgUrl;
+      }
+    }
+    const mime = imageMimeForPath(cleanPath);
+    if (!mime) continue;
+    const bytes = await readBytes(cleanPath);
+    if (bytes && bytes.length > 0) {
+      const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
+      rememberLocalImageDataUrl(cleanPath, dataUrl);
+      return dataUrl;
+    }
+  }
+  return null;
+}
 
-    if (isSaf) {
-      const cached = safImageDataUrlCache.get(path);
+export function installSvgImageFallbacks(root: ParentNode): void {
+  // #754 — Warm & bind in-memory cache for remote http(s) images in the same pass
+  // so every Preview / Live Edit surface shares zero-reload tab-switch caching.
+  installRemoteImageCache(root);
+  // #768 & #814 — Unified local-image fallback pipeline:
+  // 1) Try any `data-solomd-fallbacks` `asset://` URLs (vault/note-dir fallbacks).
+  // 2) If all `asset://` URLs fail (e.g. Windows proxy blocking `asset.localhost`
+  //    or SVG/SAF/UNC paths), read bytes directly via Tauri IPC as a `data:` URL.
+  const targets = root.querySelectorAll<HTMLImageElement>(
+    'img[data-solomd-fallbacks], img[data-solomd-local-src]',
+  );
+  for (const img of Array.from(targets)) {
+    if (img.dataset.solomdLocalFallbackBound === '1') continue;
+    img.dataset.solomdLocalFallbackBound = '1';
+
+    let urlQueue: string[] = [];
+    try {
+      const parsed = JSON.parse(img.dataset.solomdFallbacks || '[]');
+      if (Array.isArray(parsed)) {
+        urlQueue = parsed.filter((u): u is string => typeof u === 'string' && u.length > 0);
+      }
+    } catch {
+      urlQueue = [];
+    }
+
+    const primaryLocalPath = img.dataset.solomdLocalSrc || '';
+    let fallbackLocalPaths: string[] = [];
+    try {
+      const parsed = JSON.parse(img.dataset.solomdFallbackPaths || '[]');
+      if (Array.isArray(parsed)) {
+        fallbackLocalPaths = parsed.filter((p): p is string => typeof p === 'string' && p.length > 0);
+      }
+    } catch {
+      fallbackLocalPaths = [];
+    }
+    const candidateLocalPaths = [primaryLocalPath, ...fallbackLocalPaths].filter(Boolean);
+
+    if (primaryLocalPath.startsWith('saf:')) {
+      const cached = safImageDataUrlCache.get(primaryLocalPath);
       if (cached) {
         img.src = cached;
       } else {
-        void loadSafImageDataUrl(path).then((dataUrl) => {
+        void loadSafImageDataUrl(primaryLocalPath).then((dataUrl) => {
           if (dataUrl) img.src = dataUrl;
         });
       }
       continue;
     }
 
-    const fallback = async () => {
+    let urlIdx = 0;
+    let ipcAttempted = false;
+    const handleError = () => {
       if (img.src.startsWith('data:image/')) return;
-      if (isAndroidStorage) {
-        const safDataUrl = await loadSafImageDataUrl(path);
-        if (safDataUrl) {
-          img.src = safDataUrl;
+      while (urlIdx < urlQueue.length) {
+        const nextUrl = urlQueue[urlIdx++];
+        if (nextUrl && img.src !== nextUrl) {
+          img.src = nextUrl;
           return;
         }
       }
-      if (isSvg) {
-        const dataUrl = await loadLocalSvgDataUrl(path);
-        if (dataUrl) img.src = dataUrl;
-      }
+      if (ipcAttempted || candidateLocalPaths.length === 0) return;
+      ipcAttempted = true;
+      void loadLocalImageDataUrl(candidateLocalPaths).then((dataUrl) => {
+        if (dataUrl && !img.src.startsWith('data:image/')) {
+          img.src = dataUrl;
+        }
+      });
     };
-    img.addEventListener('error', fallback, { once: true });
+
+    img.addEventListener('error', handleError);
     if (img.complete && img.naturalWidth === 0) {
-      void fallback();
+      handleError();
     }
   }
 }

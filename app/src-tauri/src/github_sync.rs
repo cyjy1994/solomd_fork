@@ -578,36 +578,163 @@ fn save_config(workspace: &Path, cfg: &SyncConfig) -> Result<(), String> {
     fs::write(&path, body).map_err(|e| e.to_string())
 }
 
-/// Ensure `.solomd/` is in the workspace's git ignore list. Each device
-/// has its own sync.json (different timestamps, possibly different remote
-/// URL across forks), so committing it would produce a conflict on
-/// every pull. Idempotent — safe to call before every push.
+/// Ensure `.solomd/`, `.solomd-sync/`, and `.solomd-encrypted/` are in the
+/// workspace's git ignore list. Each device has its own sync.json, client_id,
+/// and local-base manifest, so committing them produces cross-device conflicts
+/// (#872). Idempotent — safe to call before every push and after bootstrap pull.
 fn ensure_gitignore_excludes_solomd(workspace: &Path) -> Result<(), String> {
     let gitignore = workspace.join(".gitignore");
     let existing = fs::read_to_string(&gitignore).unwrap_or_default();
-    if existing
-        .lines()
-        .any(|l| l.trim() == ".solomd/" || l.trim() == ".solomd")
-    {
+    let required = [".solomd/", ".solomd-sync/", ".solomd-encrypted/"];
+    let mut missing: Vec<&str> = Vec::new();
+    for rule in required {
+        let bare = rule.trim_end_matches('/');
+        let has_rule = existing
+            .lines()
+            .any(|l| l.trim() == rule || l.trim() == bare);
+        if !has_rule {
+            missing.push(rule);
+        }
+    }
+    if missing.is_empty() {
         return Ok(());
     }
     let mut new = existing;
     if !new.is_empty() && !new.ends_with('\n') {
         new.push('\n');
     }
-    new.push_str("# SoloMD workspace metadata — per-device, do not sync.\n");
-    new.push_str(".solomd/\n");
+    if !new.contains("# SoloMD workspace metadata") {
+        new.push_str("# SoloMD workspace metadata — per-device, do not sync.\n");
+    }
+    for rule in missing {
+        new.push_str(rule);
+        new.push('\n');
+    }
     fs::write(&gitignore, new).map_err(|e| e.to_string())
+}
+
+fn is_repo_unborn(repo: &Repository) -> bool {
+    match repo.head() {
+        Ok(_) => false,
+        Err(e) => e.code() == git2::ErrorCode::UnbornBranch || repo.is_empty().unwrap_or(false),
+    }
+}
+
+fn is_internal_sync_meta_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    norm == ".gitignore"
+        || norm == ".solomd"
+        || norm.starts_with(".solomd/")
+        || norm == ".solomd-sync"
+        || norm.starts_with(".solomd-sync/")
+        || norm == ".solomd-encrypted"
+        || norm.starts_with(".solomd-encrypted/")
+}
+
+/// True when a newly initialized local repo has never synced yet and only has
+/// a single auto-generated root commit containing metadata (`.gitignore` /
+/// `.solomd*`) with zero user notes — safe to adopt remote history cleanly (#872).
+fn is_metadata_only_bootstrap(repo: &Repository, cfg: &SyncConfig) -> bool {
+    if cfg.last_push_at.is_some() || cfg.last_pull_at.is_some() {
+        return false;
+    }
+    let Ok(head) = repo.head() else {
+        return false;
+    };
+    let Ok(commit) = head.peel_to_commit() else {
+        return false;
+    };
+    if commit.parent_count() > 0 {
+        return false;
+    }
+    let Ok(tree) = commit.tree() else {
+        return false;
+    };
+    let mut has_user_entry = false;
+    let _ = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+        if entry.kind() == Some(git2::ObjectType::Blob) {
+            let name = entry.name().unwrap_or("");
+            let rel = if root.is_empty() {
+                name.to_string()
+            } else {
+                format!("{root}{name}")
+            };
+            if !is_internal_sync_meta_rel(&rel) {
+                has_user_entry = true;
+                return git2::TreeWalkResult::Abort;
+            }
+        }
+        git2::TreeWalkResult::Ok
+    });
+    !has_user_entry
+}
+
+fn backup_colliding_local_files_before_bootstrap(
+    repo: &Repository,
+    workdir: &Path,
+    upstream_oid: git2::Oid,
+) {
+    let Ok(commit) = repo.find_commit(upstream_oid) else {
+        return;
+    };
+    let Ok(tree) = commit.tree() else {
+        return;
+    };
+    let _ = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return git2::TreeWalkResult::Ok;
+        }
+        let Some(name) = entry.name() else {
+            return git2::TreeWalkResult::Ok;
+        };
+        let rel = if root.is_empty() {
+            name.to_string()
+        } else {
+            format!("{root}{name}")
+        };
+        if is_internal_sync_meta_rel(&rel) {
+            return git2::TreeWalkResult::Ok;
+        }
+        let local_path = workdir.join(&rel);
+        if !local_path.is_file() {
+            return git2::TreeWalkResult::Ok;
+        }
+        if let (Ok(local_bytes), Ok(obj)) = (fs::read(&local_path), entry.to_object(repo)) {
+            if let Some(blob) = obj.as_blob() {
+                if blob.content() == local_bytes.as_slice() {
+                    return git2::TreeWalkResult::Ok;
+                }
+            }
+            let stem = local_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("note");
+            let ext = local_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            let backup_name = format!("{stem} (local-before-sync){ext}");
+            let backup_path = local_path
+                .parent()
+                .unwrap_or(workdir)
+                .join(backup_name);
+            let _ = fs::copy(&local_path, backup_path);
+        }
+        git2::TreeWalkResult::Ok
+    });
 }
 
 fn open_or_init_repo(workspace: &Path) -> Result<Repository, String> {
     if let Ok(repo) = Repository::open(workspace) {
         return Ok(repo);
     }
-    // First link — initialize the repo so the user doesn't have to do it
-    // manually. AutoGit usually beats us to this, but defending against
-    // the case where AutoGit was off when sync was set up.
-    Repository::init(workspace).map_err(|e| format!("git init failed: {}", e))
+    // #872 — Initialize fresh repositories directly on `main` instead of
+    // libgit2's legacy `master` default so linking to modern GitHub/Gitea/Gitee
+    // repositories works seamlessly on first pull/push.
+    let mut opts = git2::RepositoryInitOptions::new();
+    opts.initial_head("main");
+    Repository::init_opts(workspace, &opts).map_err(|e| format!("git init failed: {}", e))
 }
 
 #[tauri::command]
@@ -655,7 +782,14 @@ pub async fn github_link_workspace(
         // never committed into the workspace's own (optional AutoGit)
         // history, otherwise a local AutoGit pass would scoop up the
         // ciphertext mirror as duplicate noise.
-        ensure_gitignore_excludes_solomd(&path)?;
+        // #872 — Only write `.gitignore` immediately if the repo already has
+        // local commits (or E2EE shadow mode). On an unborn empty workspace,
+        // deferring `.gitignore` until the first pull/push keeps the working
+        // tree clean so initial checkout from an existing remote never trips
+        // over untracked `.gitignore` or falsely flags `status.dirty = true`.
+        if encrypted || !is_repo_unborn(&repo) {
+            ensure_gitignore_excludes_solomd(&path)?;
+        }
         Ok(cfg)
     })
     .await
@@ -871,11 +1005,23 @@ pub async fn github_sync_status(folder: String) -> Result<SyncStatus, String> {
             Err(_) => return Ok(status),
         };
 
-        // Dirty = uncommitted working-tree changes.
+        // Dirty = uncommitted working-tree changes (ignoring SoloMD's own
+        // bootstrap metadata files when the repo is still unborn before its first pull).
+        let unborn = is_repo_unborn(&repo);
         if let Ok(statuses) = repo.statuses(None) {
-            status.dirty = statuses
-                .iter()
-                .any(|e| !e.status().is_ignored() && !e.status().is_empty());
+            status.dirty = statuses.iter().any(|e| {
+                if e.status().is_ignored() || e.status().is_empty() {
+                    return false;
+                }
+                if unborn {
+                    if let Some(p) = e.path() {
+                        if is_internal_sync_meta_rel(p) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
         }
 
         // Ahead / behind counts vs origin/<head>. Quietly skip if origin
@@ -942,17 +1088,19 @@ fn push_remote(repo: &Repository, remote: &mut git2::Remote<'_>, token: &str, re
     remote.push(&[refspec], Some(&mut opts)).map_err(|e| e.to_string())
 }
 
+/// `branch` may be `*` for first-time discovery of custom remote branches.
 fn fetch_remote(repo: &Repository, remote: &mut git2::Remote<'_>, token: &str, branch: &str) -> Result<(), String> {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
     let url = remote.url().unwrap_or("");
     if let Some(proxy) = socks_git::selected_proxy(url, read_proxy_url().as_deref()) {
-        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
         return socks_git::transfer(repo.path(), url, token, &proxy, "fetch", &refspec);
     }
     let mut opts = FetchOptions::new();
     opts.remote_callbacks(make_callbacks(token.to_string()));
     opts.proxy_options(make_proxy_options());
     opts.download_tags(AutotagOption::All);
-    remote.fetch(&[branch], Some(&mut opts), None).map_err(|e| e.to_string())
+    let source = if branch == "*" { refspec.as_str() } else { branch };
+    remote.fetch(&[source], Some(&mut opts), None).map_err(|e| e.to_string())
 }
 
 fn make_callbacks(token: String) -> git2::RemoteCallbacks<'static> {
@@ -1375,6 +1523,7 @@ pub fn github_push_inner(
     commit_message: Option<String>,
 ) -> Result<(), String> {
     let path = PathBuf::from(&folder);
+    super::webdav_sync::append_sync_log("github", "push", &format!("开始 Git 推送: {folder}"));
     let cfg = load_config(&path)?.unwrap_or_default();
     let repo_dir = git_dir(&path)?;
     if cfg.encrypted {
@@ -1383,8 +1532,11 @@ pub fn github_push_inner(
             .clone()
             .unwrap_or_else(|| "encrypted: workspace state at push".to_string());
         commit_shadow_if_dirty(&repo_dir, &msg)?;
-    } else if let Some(msg) = commit_message {
-        super::git_history::git_auto_commit_inner(folder.clone(), None, Some(msg))?;
+    } else {
+        let _ = ensure_gitignore_excludes_solomd(&path);
+        // #641 — Always auto-commit pending staged/working-tree edits before
+        // pushing (commit_staged is a clean no-op when the tree matches HEAD).
+        super::git_history::git_auto_commit_inner(folder.clone(), None, commit_message)?;
     }
     let repo = Repository::open(&repo_dir).map_err(|e| e.to_string())?;
 
@@ -1464,6 +1616,15 @@ fn normalize_master_to_main(repo: &Repository) {
         {
             if let Ok(mut master) = repo.find_branch("master", git2::BranchType::Local) {
                 let _ = master.rename("main", false);
+            } else {
+                // #872 — Unborn `refs/heads/master` (no commits yet): repoint
+                // symbolic HEAD directly to `refs/heads/main`.
+                let _ = repo.reference_symbolic(
+                    "HEAD",
+                    "refs/heads/main",
+                    true,
+                    "normalize unborn master to main",
+                );
             }
         }
     }
@@ -1503,41 +1664,74 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
         }
     }
         let repo = Repository::open(&path).map_err(|e| e.to_string())?;
-        // #147 — normalize the same way push does, or a device whose local
-        // repo is still on libgit2's default `master` fetches the nonexistent
-        // `origin/master` forever while every other device pushes to `main`.
+        // #147 / #872 — normalize both born and unborn `master` -> `main`.
         normalize_master_to_main(&repo);
-        let head = repo.head().map_err(|e| e.to_string())?;
-        let branch_name = head
-            .shorthand()
-            .ok_or_else(|| "HEAD is detached; cannot pull".to_string())?
-            .to_string();
+        let unborn = is_repo_unborn(&repo);
+        let metadata_bootstrap = !unborn && !cfg.encrypted && is_metadata_only_bootstrap(&repo, &cfg);
+        let mut branch_name = if unborn {
+            repo.find_reference("HEAD")
+                .ok()
+                .and_then(|r| {
+                    r.symbolic_target()
+                        .and_then(|t| t.strip_prefix("refs/heads/"))
+                        .map(|s| s.to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "main".to_string())
+        } else {
+            let head = repo.head().map_err(|e| e.to_string())?;
+            head.shorthand()
+                .ok_or_else(|| "HEAD is detached; cannot pull".to_string())?
+                .to_string()
+        };
 
-        // 1) Fetch. Legacy escape hatch: a remote that predates the
-        // master→main normalization may only have `master` — if fetching
-        // `main` yields no such remote ref, retry `master` and merge from
-        // that (same lineage; the next push then creates `main` on the
-        // remote). Note "yields no ref" ≠ fetch error: some transports
-        // (https) fail the fetch of a missing branch outright, others
-        // (file://, used by the integration tests) succeed silently and
-        // just create nothing — so success is judged by the remote-tracking
-        // ref existing afterwards, not by the fetch call's Result.
+        // 1) Fetch. On an unborn / first-time bootstrap workspace (#872), also
+        // auto-discover any custom remote branch if neither `main` nor `master` exists.
         let mut origin = repo.find_remote("origin").map_err(|e| e.to_string())?;
         let mut upstream_branch = branch_name.clone();
-        let mut fetch_err: Option<String> = None;
-        if let Err(e) = fetch_remote(&repo, &mut origin, &token, &branch_name) {
-            fetch_err = Some(e);
-        }
+        let fetch_err = fetch_remote(&repo, &mut origin, &token, &branch_name).err();
         let ref_exists = |name: &str| {
             repo.find_reference(&format!("refs/remotes/origin/{name}"))
                 .is_ok()
         };
-        if !ref_exists(&upstream_branch) && branch_name == "main" {
-            if let Err(e) = fetch_remote(&repo, &mut origin, &token, "master") {
-                return Err(format!("fetch failed: {}", fetch_err.unwrap_or(e)));
+        // A failed fetch must not fall through to merging a stale tracking ref.
+        if ref_exists(&upstream_branch) {
+            if let Some(e) = &fetch_err {
+                return Err(format!("fetch failed: {e}"));
             }
-            if ref_exists("master") {
-                upstream_branch = "master".to_string();
+        }
+        if !ref_exists(&upstream_branch)
+            && branch_name != "main"
+            && fetch_remote(&repo, &mut origin, &token, "main").is_ok()
+            && ref_exists("main")
+        {
+            upstream_branch = "main".to_string();
+        }
+        if !ref_exists(&upstream_branch)
+            && branch_name != "master"
+            && fetch_remote(&repo, &mut origin, &token, "master").is_ok()
+            && ref_exists("master")
+        {
+            upstream_branch = "master".to_string();
+        }
+        if !ref_exists(&upstream_branch) && (unborn || metadata_bootstrap) {
+            if fetch_remote(&repo, &mut origin, &token, "*").is_ok() {
+                if ref_exists("main") {
+                    upstream_branch = "main".to_string();
+                } else if ref_exists("master") {
+                    upstream_branch = "master".to_string();
+                } else if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
+                    for b in branches.flatten() {
+                        if let Ok(Some(name)) = b.0.name() {
+                            if let Some(short) = name.strip_prefix("origin/") {
+                                if short != "HEAD" && !short.is_empty() {
+                                    upstream_branch = short.to_string();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if !ref_exists(&upstream_branch) {
@@ -1550,12 +1744,6 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
             });
         }
 
-        if let Some(e) = fetch_err {
-            if upstream_branch == branch_name {
-                return Err(format!("fetch failed: {}", e));
-            }
-        }
-
         // 2) Look up the upstream ref we just fetched.
         let upstream_ref = repo
             .find_reference(&format!("refs/remotes/origin/{}", upstream_branch))
@@ -1563,6 +1751,46 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
         let upstream_commit = repo
             .reference_to_annotated_commit(&upstream_ref)
             .map_err(|e| e.to_string())?;
+
+        // #872 — Unborn local repository (or metadata-only single init commit):
+        // adopt the remote branch's name & commit directly, safely reconciling
+        // `.gitignore` and preserving this device's own `.solomd-sync/client_id`
+        // (and backing up any pre-existing colliding local user files).
+        if unborn || metadata_bootstrap {
+            branch_name = upstream_branch.clone();
+            let client_id_path = path.join(".solomd-sync").join("client_id");
+            let saved_client_id = fs::read(&client_id_path).ok();
+            if !cfg.encrypted {
+                backup_colliding_local_files_before_bootstrap(&repo, &path, upstream_commit.id());
+            }
+            let upstream_oid = upstream_commit.id();
+            repo.reference(
+                &format!("refs/heads/{}", branch_name),
+                upstream_oid,
+                true,
+                "bootstrap local branch from remote via SoloMD GitHub sync",
+            )
+            .map_err(|e| e.to_string())?;
+            repo.set_head(&format!("refs/heads/{}", branch_name))
+                .map_err(|e| e.to_string())?;
+            repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+                .map_err(|e| e.to_string())?;
+            if let Some(cid_bytes) = saved_client_id {
+                if let Some(parent) = client_id_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&client_id_path, cid_bytes);
+            }
+            if !cfg.encrypted {
+                let _ = ensure_gitignore_excludes_solomd(&workspace);
+            }
+            stamp_pull(&workspace);
+            finalize_decrypt(&cfg, &workspace)?;
+            return Ok(PullResult {
+                kind: "fast_forward".into(),
+                conflicts: vec![],
+            });
+        }
 
         // 3) Decide what to do.
         let analysis = repo
@@ -1582,13 +1810,14 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
 
         if analysis.0.is_fast_forward() {
             // FF: move HEAD to the upstream commit and check out the tree.
-            let mut head_ref = repo
-                .find_reference(&format!("refs/heads/{}", branch_name))
-                .map_err(|e| e.to_string())?;
             let upstream_oid = upstream_commit.id();
-            head_ref
-                .set_target(upstream_oid, "fast-forward via SoloMD GitHub sync")
-                .map_err(|e| e.to_string())?;
+            repo.reference(
+                &format!("refs/heads/{}", branch_name),
+                upstream_oid,
+                true,
+                "fast-forward via SoloMD GitHub sync",
+            )
+            .map_err(|e| e.to_string())?;
             repo.set_head(&format!("refs/heads/{}", branch_name))
                 .map_err(|e| e.to_string())?;
             repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
@@ -1604,6 +1833,7 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
         // Diverged: try a normal merge. If it produces conflicts we
         // surface the list and stop — the writer-class user wants a UI,
         // not a bare merge marker file.
+        let head = repo.head().map_err(|e| e.to_string())?;
         let local_commit = repo
             .reference_to_annotated_commit(&head)
             .map_err(|e| e.to_string())?;
@@ -1681,6 +1911,7 @@ fn finalize_decrypt(cfg: &SyncConfig, workspace: &Path) -> Result<(), String> {
 #[tauri::command]
 pub async fn github_pull(folder: String) -> Result<PullResult, String> {
     let path = PathBuf::from(&folder);
+    super::webdav_sync::append_sync_log("github", "pull", &format!("开始 Git 拉取: {folder}"));
     let cfg = load_config(&path)?.unwrap_or_default();
     let token = match cfg.provider.as_str() {
         "gitea" => gitea_read_token()?.ok_or("no Gitea token set")?,
@@ -1706,6 +1937,10 @@ fn signature(repo: &Repository) -> Result<Signature<'static>, String> {
     Signature::now("SoloMD", "solomd@local").map_err(|e| e.to_string())
 }
 
+fn read_config_opt(workspace: &Path) -> Option<SyncConfig> {
+    load_config(workspace).ok().flatten()
+}
+
 #[tauri::command]
 pub async fn github_resolve_conflict(
     folder: String,
@@ -1714,12 +1949,20 @@ pub async fn github_resolve_conflict(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let path = PathBuf::from(&folder);
-        let repo = Repository::open(&path).map_err(|e| e.to_string())?;
+        let cfg = read_config_opt(&path);
+        let is_enc = cfg.as_ref().map(|c| c.encrypted).unwrap_or(false);
+        let repo_dir = if is_enc { git_dir(&path)? } else { path.clone() };
+        let repo = Repository::open(&repo_dir).map_err(|e| e.to_string())?;
         let mut index = repo.index().map_err(|e| e.to_string())?;
         if !index.has_conflicts() {
             return Ok(());
         }
-        let abs = path.join(&file);
+        let plain_file = if is_enc {
+            file.strip_suffix(".enc").unwrap_or(&file).to_string()
+        } else {
+            file.clone()
+        };
+        let abs = path.join(&plain_file);
 
         // Find the conflict entry for this path.
         let conflicts = index.conflicts().map_err(|e| e.to_string())?;
@@ -1741,23 +1984,82 @@ pub async fn github_resolve_conflict(
             }
         }
 
+        let decrypt_if_needed = |raw: &[u8]| -> Result<Vec<u8>, String> {
+            if is_enc && file.ends_with(".enc") {
+                let key = super::crypto::load_key(&path)?;
+                super::crypto::decrypt_bytes(&key, &plain_file, raw)
+                    .or_else(|_| super::crypto::decrypt_bytes(&key, &file, raw))
+            } else {
+                Ok(raw.to_vec())
+            }
+        };
+
         match choice.as_str() {
-            "local" => {
-                if let Some(ours) = found_ours {
+            "local" | "ours" => {
+                if is_enc {
+                    if abs.exists() {
+                        let plain = fs::read(&abs).map_err(|e| e.to_string())?;
+                        if file.ends_with(".enc") {
+                            let key = super::crypto::load_key(&path)?;
+                            let enc = super::crypto::encrypt_bytes(&key, &plain_file, &plain)?;
+                            let shadow_file = repo_dir.join(&file);
+                            if let Some(parent) = shadow_file.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            fs::write(&shadow_file, enc).map_err(|e| e.to_string())?;
+                        } else {
+                            let shadow_file = repo_dir.join(&file);
+                            if let Some(parent) = shadow_file.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            fs::write(&shadow_file, &plain).map_err(|e| e.to_string())?;
+                        }
+                    } else if let Some(ours) = found_ours {
+                        let blob = repo.find_blob(ours.id).map_err(|e| e.to_string())?;
+                        let plain = decrypt_if_needed(blob.content())?;
+                        if let Some(parent) = abs.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        super::watcher::mark_self_write(&abs.to_string_lossy());
+                        fs::write(&abs, &plain).map_err(|e| e.to_string())?;
+                        let shadow_file = repo_dir.join(&file);
+                        if let Some(parent) = shadow_file.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        fs::write(&shadow_file, blob.content()).map_err(|e| e.to_string())?;
+                    }
+                } else if let Some(ours) = found_ours {
                     let blob = repo.find_blob(ours.id).map_err(|e| e.to_string())?;
+                    if let Some(parent) = abs.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    super::watcher::mark_self_write(&abs.to_string_lossy());
                     fs::write(&abs, blob.content()).map_err(|e| e.to_string())?;
                 }
             }
-            "remote" => {
+            "remote" | "theirs" => {
                 if let Some(theirs) = found_theirs {
                     let blob = repo.find_blob(theirs.id).map_err(|e| e.to_string())?;
-                    fs::write(&abs, blob.content()).map_err(|e| e.to_string())?;
+                    let plain = decrypt_if_needed(blob.content())?;
+                    if let Some(parent) = abs.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    super::watcher::mark_self_write(&abs.to_string_lossy());
+                    fs::write(&abs, &plain).map_err(|e| e.to_string())?;
+                    if is_enc {
+                        let shadow_file = repo_dir.join(&file);
+                        if let Some(parent) = shadow_file.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        fs::write(&shadow_file, blob.content()).map_err(|e| e.to_string())?;
+                    }
                 }
             }
             "both" => {
                 // Keep local AS-IS, write remote alongside as `<name>.remote-<date>.md`.
                 if let Some(theirs) = found_theirs {
                     let blob = repo.find_blob(theirs.id).map_err(|e| e.to_string())?;
+                    let plain = decrypt_if_needed(blob.content())?;
                     let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
                     let ext = abs
                         .extension()
@@ -1766,7 +2068,22 @@ pub async fn github_resolve_conflict(
                         .unwrap_or_default();
                     let now = chrono_like_date();
                     let neighbor = abs.with_file_name(format!("{}.remote-{}{}", stem, now, ext));
-                    fs::write(&neighbor, blob.content()).map_err(|e| e.to_string())?;
+                    super::watcher::mark_self_write(&neighbor.to_string_lossy());
+                    fs::write(&neighbor, &plain).map_err(|e| e.to_string())?;
+                    if is_enc && abs.exists() {
+                        let local_plain = fs::read(&abs).map_err(|e| e.to_string())?;
+                        let shadow_file = repo_dir.join(&file);
+                        if let Some(parent) = shadow_file.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if file.ends_with(".enc") {
+                            let key = super::crypto::load_key(&path)?;
+                            let enc = super::crypto::encrypt_bytes(&key, &plain_file, &local_plain)?;
+                            fs::write(&shadow_file, enc).map_err(|e| e.to_string())?;
+                        } else {
+                            fs::write(&shadow_file, &local_plain).map_err(|e| e.to_string())?;
+                        }
+                    }
                 }
             }
             _ => return Err(format!("unknown choice: {}", choice)),

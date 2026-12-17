@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { useAppMenu } from '../composables/useAppMenu';
-import { ref, computed, watch, onUnmounted, nextTick } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { getVersion } from '@tauri-apps/api/app';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { shortcutLabel } from '../lib/keybindings';
 import { invoke } from '@tauri-apps/api/core';
 import { useSettingsStore } from '../stores/settings';
+import { useCloudSyncStore } from '../stores/cloudSync';
 import { useTabsStore } from '../stores/tabs';
 import { useToastsStore } from '../stores/toasts';
 import { useWorkspaceStore } from '../stores/workspace';
@@ -13,10 +16,33 @@ import { themeOptions, themeFamily } from '../lib/themes';
 import { useI18n } from '../i18n';
 import { winTitleBar } from '../lib/chrome';
 import { quickCaptureError } from '../lib/quick-capture-status';
+import { previewGithubImagePath } from '../lib/image-upload';
 
 function openToolbarCustomize() {
+  // #644 — Close Settings first so ToolbarCustomizeModal (same DsModal z-index,
+  // mounted earlier in <body> via Toolbar.vue) is never hidden behind Settings.
+  emit('close');
   window.dispatchEvent(new CustomEvent('solomd:open-toolbar-customize'));
 }
+
+function openUnusedAssetsModal() {
+  emit('close');
+  window.dispatchEvent(new CustomEvent('solomd:open-unused-assets'));
+}
+
+const ghImagePreview = computed(() =>
+  previewGithubImagePath(
+    {
+      ghImageRepo: settings.ghImageRepo,
+      ghImageBranch: settings.ghImageBranch,
+      ghImagePathPrefix: settings.ghImagePathPrefix,
+      ghImageDirTemplate: settings.ghImageDirTemplate,
+      ghImageFilenameTemplate: settings.ghImageFilenameTemplate,
+      ghImageCdn: settings.ghImageCdn,
+    },
+    'screenshot.png',
+  ),
+);
 import {
   activeKeyActions,
   combosFor,
@@ -28,6 +54,8 @@ import {
   filterKeyActions,
   WRITER_PRESET,
   writerPresetActive,
+  VSCODE_PRESET,
+  vscodePresetActive,
   typoraPreset,
   presetActive,
   KEY_CATEGORIES,
@@ -39,6 +67,7 @@ import { isMasBuild } from '../lib/check-update';
 import { useUpdateCheck } from '../composables/useUpdateCheck';
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
 import { useFiles } from '../composables/useFiles';
+import { useDailyNotes } from '../composables/useDailyNotes';
 import AISettings from './AISettings.vue';
 import CitationPickerSettings from './CitationPickerSettings.vue';
 import CaptureEndpointSettings from './CaptureEndpointSettings.vue';
@@ -67,7 +96,10 @@ import Icons from './Icons.vue';
 import { getDict } from '../i18n';
 import { flatten, englishFallbackNeedles, blockMatches, normalize, queryMatcher } from '../lib/settings-search';
 import {
+  approveAndEnablePlugin,
+  computePluginTrustHash,
   getUserPlugins,
+  isPluginPendingTrust,
   saveUserPlugins,
   STARTER_PLUGIN_PRESETS,
   syncWorkspacePlugins,
@@ -105,8 +137,30 @@ function refreshUserPlugins() {
 }
 
 function toggleUserPlugin(id: string) {
+  const target = userPlugins.value.find((p) => p.id === id);
+  if (target && !target.enabled && isPluginPendingTrust(target)) {
+    trustAndEnableUserPlugin(id);
+    return;
+  }
   const next = userPlugins.value.map((p) =>
     p.id === id ? { ...p, enabled: !p.enabled } : p,
+  );
+  saveUserPlugins(next);
+  userPlugins.value = next;
+}
+
+function trustAndEnableUserPlugin(id: string) {
+  const target = userPlugins.value.find((p) => p.id === id);
+  if (!target) return;
+  const caps = (target.capabilities || []).join(', ') || 'default';
+  const msg = isZhLocale.value
+    ? `确认信任并启用工作区插件「${target.name}」吗？\n该插件包含脚本或 Webhook 动作（声明权限：${caps}）。请仅在信任该工作区来源时启用。`
+    : `Trust and enable workspace plugin "${target.name}"?\nThis plugin contains script or webhook actions (declared capabilities: ${caps}). Only approve plugins from workspaces you trust.`;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(msg)) {
+    return;
+  }
+  const next = userPlugins.value.map((p) =>
+    p.id === id ? approveAndEnablePlugin(p) : p,
   );
   saveUserPlugins(next);
   userPlugins.value = next;
@@ -119,11 +173,18 @@ function removeUserPlugin(id: string) {
 }
 
 async function installStarterPlugin(preset: UserPluginManifest) {
+  const installed: UserPluginManifest = {
+    ...preset,
+    enabled: true,
+    source: 'local',
+    trustRequired: false,
+    trustedHash: computePluginTrustHash(preset),
+  };
   const cur = getUserPlugins();
   const idx = cur.findIndex((p) => p.id === preset.id);
   const next = idx >= 0
-    ? cur.map((p, i) => (i === idx ? { ...preset, enabled: true } : p))
-    : [...cur, { ...preset, enabled: true }];
+    ? cur.map((p, i) => (i === idx ? installed : p))
+    : [...cur, installed];
   saveUserPlugins(next);
   userPlugins.value = next;
   const wsFolder = useWorkspaceStore().currentFolder;
@@ -155,7 +216,20 @@ function withChord(key: string, actionId: string): string {
 // v3.0 — left-side category nav. Settings was a 30+ item single scroll;
 // split into 6 groups so the user navigates by category, not by scroll.
 type SettingsCategory = 'basics' | 'writing' | 'sync' | 'integrations' | 'export' | 'keys' | 'advanced';
+type BasicsSubTab = 'appearance' | 'typography' | 'editor' | 'preview' | 'layout' | 'navigation';
 const activeCategory = ref<SettingsCategory>('basics');
+const activeBasicsBranch = ref<BasicsSubTab>('appearance');
+const basicsBranches = computed<Array<{ id: BasicsSubTab; label: string }>>(() => {
+  const zh = isZhLocale.value;
+  return [
+    { id: 'appearance', label: zh ? '基础与外观' : 'Appearance' },
+    { id: 'typography', label: zh ? '字体与排版' : 'Typography' },
+    { id: 'editor', label: zh ? '编辑器' : 'Editor' },
+    { id: 'preview', label: zh ? '渲染与预览' : 'Rendering' },
+    { id: 'layout', label: zh ? '布局' : 'Layout' },
+    { id: 'navigation', label: zh ? '导航栏' : 'Navigation' },
+  ];
+});
 const activeSyncBranch = ref<SyncSubTab>(gitBackend ? 'git' : 'cloud_api');
 const syncBranches = computed<Array<{ id: SyncSubTab; label: string }>>(() => {
   const zh = isZhLocale.value;
@@ -178,7 +252,7 @@ const syncBranches = computed<Array<{ id: SyncSubTab; label: string }>>(() => {
 // (pages are toggled via CSS display), so one page's scrollTop leaked into
 // every other page. Reset to top on each category switch.
 const bodyEl = ref<HTMLElement | null>(null);
-watch([activeCategory, activeSyncBranch], () => {
+watch([activeCategory, activeBasicsBranch, activeSyncBranch], () => {
   bodyEl.value?.scrollTo({ top: 0 });
 });
 // ---------------------------------------------------------------------------
@@ -257,6 +331,25 @@ function applyWriterPreset(): void {
 }
 function undoWriterPreset(): void {
   for (const id of Object.keys(WRITER_PRESET)) settings.setKeybinding(id, undefined);
+}
+
+// #692 — VS Code-style shortcut preset (Ctrl/Cmd+Shift+P = Command Palette, Ctrl/Cmd+B = Bold).
+const vscodePresetOn = computed(() => vscodePresetActive(settings.keybindings));
+const vscodePresetKeys = computed(() => ({
+  palette: formatCombo(VSCODE_PRESET['palette.open'], macKeys),
+  bold: formatCombo(VSCODE_PRESET['fmt.bold'], macKeys),
+  tree: formatCombo(VSCODE_PRESET['view.toggleFileTree'], macKeys),
+}));
+function applyVscodePreset(): void {
+  for (const [id, combo] of Object.entries(VSCODE_PRESET)) settings.setKeybinding(id, combo);
+  toasts.success(
+    isZhLocale.value
+      ? `已切换为 VS Code 快捷键方案（${vscodePresetKeys.value.palette} 命令面板，${vscodePresetKeys.value.bold} 加粗）`
+      : `Applied VS Code shortcuts (${vscodePresetKeys.value.palette} Palette, ${vscodePresetKeys.value.bold} Bold)`,
+  );
+}
+function undoVscodePreset(): void {
+  for (const id of Object.keys(VSCODE_PRESET)) settings.setKeybinding(id, undefined);
 }
 
 /**
@@ -345,6 +438,29 @@ const activeCategoryLabelKey = computed(
 
 // Shared with Help → Check for Updates (composables/useUpdateCheck.ts).
 const { checking: checkingUpdate, manualCheckUpdate } = useUpdateCheck();
+const appVersion = ref('');
+onMounted(() => {
+  void getVersion()
+    .then((v) => {
+      appVersion.value = v;
+    })
+    .catch(() => {});
+});
+async function copyAppVersion() {
+  if (!appVersion.value) return;
+  const text = `v${appVersion.value}`;
+  try {
+    await writeText(text);
+    toasts.success(isZhLocale.value ? `已复制版本号 ${text}` : `Copied version ${text}`);
+  } catch {
+    try {
+      await navigator.clipboard?.writeText(text);
+      toasts.success(isZhLocale.value ? `已复制版本号 ${text}` : `Copied version ${text}`);
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 const settingDefault = ref(false);
 
@@ -360,27 +476,46 @@ async function setAsDefault() {
   }
 }
 
-const props = defineProps<{ open: boolean; initialSection?: string | null }>();
+const props = defineProps<{
+  open: boolean;
+  initialSection?: string | null;
+  initialSyncBranch?: string | null;
+}>();
 const emit = defineEmits<{ (e: 'close'): void }>();
 
-// Deep-link support: callers (toolbar AI button, RAG empty state, etc.)
-// pass `initial-section` to land on a specific category instead of the
-// default `basics`. We watch open transitions to true rather than the
-// section value alone, because the parent leaves the section ref in place
-// after close — re-opening would otherwise jump back to the same anchor.
-// Every category, `keys` included — it was missing, so the shortcut sheet's
-// "change shortcuts" link opened Settings on Basics instead.
+// Deep-link support: callers (toolbar AI button, RAG empty state, sync auth
+// expiry guide, etc.) pass `initial-section` (and optionally `initial-sync-branch`)
+// to land directly on the target category and Sync sub-tab.
 const VALID_CATEGORIES = new Set<SettingsCategory>([
   'basics', 'writing', 'sync', 'integrations', 'export', 'keys', 'advanced',
 ]);
+const VALID_SYNC_BRANCHES = new Set<SyncSubTab>([
+  'git', 'vaults', 'cloud_api', 'local_vault', 'webdav', 'history',
+]);
+function applyInitialDeepLink() {
+  const target = props.initialSection;
+  if (target && VALID_CATEGORIES.has(target as SettingsCategory)) {
+    activeCategory.value = target as SettingsCategory;
+  }
+  const branch = props.initialSyncBranch;
+  if (branch && VALID_SYNC_BRANCHES.has(branch as SyncSubTab)) {
+    activeCategory.value = 'sync';
+    activeSyncBranch.value = branch as SyncSubTab;
+  }
+}
 watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) return;
-    const target = props.initialSection;
-    if (target && VALID_CATEGORIES.has(target as SettingsCategory)) {
-      activeCategory.value = target as SettingsCategory;
-    }
+    // #812 — Ensure the Settings header Device ID matches backend sync log UUID.
+    void useCloudSyncStore().ensureDeviceId().catch(() => {});
+    applyInitialDeepLink();
+  },
+);
+watch(
+  () => [props.initialSection, props.initialSyncBranch] as const,
+  () => {
+    if (props.open) applyInitialDeepLink();
   },
 );
 
@@ -685,7 +820,7 @@ function markGroups() {
 }
 let groupObserver: MutationObserver | null = null;
 watch(
-  [() => props.open, activeCategory, activeSyncBranch, searchQuery, () => settings.language],
+  [() => props.open, activeCategory, activeBasicsBranch, activeSyncBranch, searchQuery, () => settings.language],
   async () => {
     await nextTick();
     markGroups();
@@ -709,6 +844,12 @@ function pickSyncBranch(branch: SyncSubTab) {
   searchQuery.value = '';
   activeCategory.value = 'sync';
   activeSyncBranch.value = branch;
+}
+
+function pickBasicsBranch(branch: BasicsSubTab) {
+  searchQuery.value = '';
+  activeCategory.value = 'basics';
+  activeBasicsBranch.value = branch;
 }
 
 /** Esc clears a query before it closes the dialog, and ⌘F / Ctrl+F jumps to
@@ -787,6 +928,28 @@ async function openDictsFolder() {
 void refreshSpellDicts();
 const tabs = useTabsStore();
 const toasts = useToastsStore();
+const dailyNotes = useDailyNotes();
+const organizingDaily = ref(false);
+async function organizeDailyNotes() {
+  if (organizingDaily.value) return;
+  organizingDaily.value = true;
+  try {
+    const res = await dailyNotes.organizeDailyNotes();
+    if (res.moved > 0) {
+      toasts.success(t('settings.dailyNotesOrganizeDone', { count: res.moved }));
+    }
+    if (res.failed > 0) {
+      toasts.error(t('settings.dailyNotesOrganizeFailed', { count: res.failed }));
+    }
+    if (res.moved === 0 && res.failed === 0) {
+      toasts.info(t('settings.dailyNotesOrganizeNone'));
+    }
+  } catch (e) {
+    toasts.error(t('settings.dailyNotesOrganizeFailed', { count: 0, error: String(e) }));
+  } finally {
+    organizingDaily.value = false;
+  }
+}
 const workspace = useWorkspaceStore();
 const files = useFiles();
 const rag = useRagStore();
@@ -1070,6 +1233,18 @@ function onSelectPdfFont(v: string) {
     class="settings-modal"
     @update:model-value="emit('close')"
   >
+    <template #header>
+      <div class="settings-modal__title-wrap">
+        <h2 class="ds-modal__title">{{ t('settings.title') }}</h2>
+        <span
+          v-if="settings.deviceId"
+          class="settings-modal__device-id"
+          :title="settings.deviceId"
+        >
+          {{ settings.language === 'zh' ? '设备ID：' : 'Device ID: ' }}{{ settings.deviceId.slice(0, 8) }}
+        </span>
+      </div>
+    </template>
       <div class="settings__search">
         <input
           ref="searchInput"
@@ -1156,15 +1331,56 @@ function onSelectPdfFont(v: string) {
                 }}
               </span>
             </button>
+            <div v-if="appVersion" class="settings__nav-version-row">
+              <button
+                type="button"
+                class="settings__nav-version"
+                :title="isZhLocale ? '点击复制版本号' : 'Click to copy version'"
+                @click="copyAppVersion"
+              >
+                SoloMD v{{ appVersion }}
+              </button>
+              <button
+                v-if="!isMobilePlatform && !masBuild"
+                type="button"
+                class="settings__nav-update-btn"
+                :disabled="checkingUpdate"
+                :title="t('settings.checkUpdate')"
+                @click="manualCheckUpdate"
+              >
+                {{ checkingUpdate ? '…' : (isZhLocale ? '检查更新' : 'Update') }}
+              </button>
+            </div>
           </div>
         </nav>
       <div
         ref="bodyEl"
         class="settings__body"
         :data-active-cat="searching ? undefined : activeCategory"
+        :data-active-basics="searching ? undefined : activeBasicsBranch"
         :data-searching="searching ? '' : undefined"
       >
         <h2 v-if="!searching" class="settings__page-title">{{ t(activeCategoryLabelKey) }}</h2>
+        <!-- #668 — Sub-tabs for the Basics category so 50+ settings stay organized -->
+        <nav
+          v-if="!searching && activeCategory === 'basics'"
+          class="settings__sync-subnav"
+          role="tablist"
+          aria-label="General settings navigation"
+        >
+          <button
+            v-for="sub in basicsBranches"
+            :key="sub.id"
+            type="button"
+            role="tab"
+            class="settings__sync-subnav-tab"
+            :class="{ 'settings__sync-subnav-tab--active': activeBasicsBranch === sub.id }"
+            :aria-selected="activeBasicsBranch === sub.id"
+            @click="pickBasicsBranch(sub.id)"
+          >
+            {{ sub.label }}
+          </button>
+        </nav>
         <!-- #528 — Single top-level Sync category tab bar right below the page title -->
         <nav
           v-if="!searching && activeCategory === 'sync'"
@@ -1197,7 +1413,7 @@ function onSelectPdfFont(v: string) {
             {{ t('settings.searchEmpty', { q: searchQuery.trim() }) }}
           </p>
         </template>
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="appearance">
           <label>{{ t('settings.language') }}</label>
           <select
             :value="settings.language"
@@ -1221,7 +1437,7 @@ function onSelectPdfFont(v: string) {
           </select>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="appearance">
           <label>{{ t('settings.theme') }}</label>
           <select
             :value="settings.followSystemTheme ? 'system' : settings.theme"
@@ -1311,9 +1527,29 @@ function onSelectPdfFont(v: string) {
           </p>
         </section>
 
+        <!-- #694 / #713 — Custom CSS Theme placed directly below Theme in Basics -> Appearance -->
+        <section data-cat="basics" data-basics="appearance">
+          <label>{{ t('settings.customCss') }}</label>
+          <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap;">
+            <button @click="pickCustomCss">{{ t('settings.pickCss') }}</button>
+            <button v-if="!IS_APP_STORE_BUILD" @click="openThemeMarketplace">{{ t('themes.browseBtn') }}</button>
+            <button v-if="settings.customCssPath" @click="settings.setCustomCssPath('')">{{ t('settings.clear') }}</button>
+          </div>
+          <div v-if="settings.customCssPath" class="css-path-row" style="font-size: 11px; color: var(--text-faint); word-break: break-all; margin-top: 4px;">
+            <span>{{ settings.customCssPath }}</span>
+            <button type="button" class="refresh-css-btn" :title="t('settings.refreshCss')" :aria-label="t('settings.refreshCss')" :disabled="isCssRefreshing" @click="refreshCustomCss">
+              <svg :class="{ 'is-spinning': isCssRefreshing }" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+                <path d="M21 3v5h-5" />
+              </svg>
+            </button>
+          </div>
+          <p v-if="!IS_APP_STORE_BUILD" class="setting-hint">{{ t('themes.browseHint') }}</p>
+        </section>
+
         <!-- Supporter micro-guide card on the first page (Option A) -->
         <div
-          data-cat="basics"
+          data-cat="basics" data-basics="appearance"
           class="settings__supporter-guide"
           :class="{ 'settings__supporter-guide--active': Boolean(activeSupporterBadge) }"
         >
@@ -1359,7 +1595,7 @@ function onSelectPdfFont(v: string) {
           </button>
         </div>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="typography">
           <label>{{ t('settings.fontFamily') }}</label>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <select
@@ -1392,7 +1628,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.fontFamilyHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="typography">
           <label>{{ t('settings.codeFontFamily') }}</label>
           <input
             type="text"
@@ -1404,7 +1640,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.codeFontFamilyHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="typography">
           <label>{{ t('settings.fontSize') }}: {{ settings.fontSize }}px</label>
           <input
             type="range"
@@ -1415,7 +1651,7 @@ function onSelectPdfFont(v: string) {
           />
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="typography">
           <label>
             {{ t('settings.lineHeight') }}: {{ (settings.lineHeight || 1.8).toFixed(2) }}
             <button
@@ -1438,7 +1674,7 @@ function onSelectPdfFont(v: string) {
           />
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="typography">
           <label>
             {{ t('settings.paragraphSpacing') }}: {{ (settings.paragraphSpacing ?? 0.9).toFixed(2) }}em
             <button
@@ -1461,7 +1697,57 @@ function onSelectPdfFont(v: string) {
           />
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="preview">
+          <label>
+            {{ settings.language === 'zh' ? '图片、图表、公式对齐方式' : 'Images, Diagrams & Math Alignment' }}
+          </label>
+          <div class="settings__field settings__field--seg" style="display:flex;gap:6px;justify-content:flex-end;">
+            <button
+              v-for="opt in (['left', 'center', 'right'] as const)"
+              :key="opt"
+              type="button"
+              class="settings-seg-btn"
+              :class="{ 'is-active': settings.editorMediaAlign === opt }"
+              :style="settings.editorMediaAlign === opt ? 'padding:4px 12px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-size:12px;cursor:pointer;' : 'padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--fill-1);color:var(--text-2);font-size:12px;cursor:pointer;'"
+              @click="settings.setEditorMediaAlign(opt)"
+            >
+              {{
+                opt === 'left'
+                  ? (settings.language === 'zh' ? '居左' : 'Left')
+                  : opt === 'center'
+                    ? (settings.language === 'zh' ? '居中' : 'Center')
+                    : (settings.language === 'zh' ? '居右' : 'Right')
+              }}
+            </button>
+          </div>
+          <p class="setting-hint">
+            {{
+              settings.language === 'zh'
+                ? '对实时编辑、预览与阅读模式生效（自定义导出可独立设置）。'
+                : 'Applies to Live Edit, Preview, and Reading modes (Custom Export has its own override).'
+            }}
+          </p>
+        </section>
+
+        <section data-cat="basics" data-basics="typography">
+          <label>
+            <input
+              type="checkbox"
+              :checked="settings.docxFirstLineIndent"
+              @change="settings.toggleDocxFirstLineIndent()"
+            />
+            {{ settings.language === 'zh' ? '正文自动增加段落前置空格（Word 导出首行缩进 2 字符）' : 'Auto First-Line Paragraph Indent (DOCX Export)' }}
+          </label>
+          <p class="setting-hint">
+            {{
+              settings.language === 'zh'
+                ? '开启后导出 .docx 时自动为每个正文段落设置首行缩进 2 个中文字符（标题、列表、代码块与图片不受影响）。'
+                : 'Automatically indents the first line of body paragraphs by 2 CJK chars when exporting to Word (.docx).'
+            }}
+          </p>
+        </section>
+
+        <section data-cat="basics" data-basics="appearance">
           <label>{{ t('settings.uiFontSize') }}: {{ settings.uiFontSize }}px</label>
           <input
             type="range"
@@ -1472,7 +1758,7 @@ function onSelectPdfFont(v: string) {
           />
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="appearance">
           <label>
             {{ t('settings.globalZoom') }}:
             {{ Math.round((settings.globalZoom || 1) * 100) }}%
@@ -1507,35 +1793,43 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.wheelZoomHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.wordWrap" @change="settings.toggleWordWrap()" />
             {{ t('settings.wordWrap') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.showLineNumbers" @change="settings.toggleLineNumbers()" />
             {{ t('settings.lineNumbers') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
+          <label>
+            <input type="checkbox" :checked="settings.sourceLineNumbers" @change="settings.toggleSourceLineNumbers()" />
+            {{ t('settings.sourceLineNumbers') }}
+          </label>
+          <div class="hint">{{ t('settings.sourceLineNumbersHint') }}</div>
+        </section>
+
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.solidCursor" @change="settings.toggleSolidCursor()" />
             {{ t('settings.solidCursor') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.viewMode === 'liveEdit' || (settings.viewMode === 'split' && settings.livePreview)" @change="settings.toggleLivePreview()" />
             {{ t('settings.livePreview') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.alwaysShowMarkers" @change="settings.toggleAlwaysShowMarkers()" />
             {{ t('settings.alwaysShowMarkers') }}
@@ -1543,7 +1837,7 @@ function onSelectPdfFont(v: string) {
           <div class="hint">{{ t('settings.alwaysShowMarkersHint') }}</div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input
               type="checkbox"
@@ -1560,7 +1854,23 @@ function onSelectPdfFont(v: string) {
           </div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
+          <label>
+            <input
+              type="checkbox"
+              :checked="settings.hideBlankLinesInLiveEdit"
+              @change="settings.toggleHideBlankLinesInLiveEdit()"
+            />
+            {{ isZhLocale ? '实时模式下隐藏空行（贴近最终排版效果）' : 'Collapse blank lines in Live Edit (WYSIWYG layout)' }}
+          </label>
+          <div class="hint">
+            {{ isZhLocale
+              ? '开启后，实时模式下非光标所在空行将自动折叠为紧凑段距（光标移入该空行时自动展开以便编辑，不影响源码与导出）。'
+              : 'When enabled, inactive blank lines in Live Edit collapse into compact paragraph gaps (moving the cursor onto a blank line expands it for editing; source text and exports are unchanged).' }}
+          </div>
+        </section>
+
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.collapseBlockSource" @change="settings.toggleCollapseBlockSource()" />
             {{ t('settings.collapseBlockSource') }}
@@ -1568,7 +1878,7 @@ function onSelectPdfFont(v: string) {
           <div class="hint">{{ t('settings.collapseBlockSourceHint') }}</div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
             <label style="margin:0;">
               <input type="checkbox" :checked="settings.highlightCurrentLine" @change="settings.toggleHighlightCurrentLine()" />
@@ -1598,7 +1908,7 @@ function onSelectPdfFont(v: string) {
           <div class="hint">{{ t('settings.highlightCurrentLineHint') }}</div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.tabTitleFromFirstLine" @change="settings.toggleTabTitleFromFirstLine()" />
             {{ t('settings.tabTitleFromFirstLine') }}
@@ -1606,7 +1916,7 @@ function onSelectPdfFont(v: string) {
           <div class="hint">{{ t('settings.tabTitleFromFirstLineHint') }}</div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.confirmSaveMissingFile" @change="settings.toggleConfirmSaveMissingFile()" />
             {{ t('settings.confirmSaveMissingFile') }}
@@ -1614,7 +1924,41 @@ function onSelectPdfFont(v: string) {
           <div class="hint">{{ t('settings.confirmSaveMissingFileHint') }}</div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
+          <label>{{ isZhLocale ? '列表内粘贴多行文本' : 'Multi-line paste in lists' }}</label>
+          <select
+            :value="settings.listMultiLinePasteMode"
+            @change="settings.setListMultiLinePasteMode(($event.target as HTMLSelectElement).value as 'softBreak' | 'listItems')"
+          >
+            <option value="softBreak">
+              {{ isZhLocale ? '对齐为软换行（默认）' : 'Align as soft breaks (default)' }}
+            </option>
+            <option value="listItems">
+              {{ isZhLocale ? '每行转为同级列表项' : 'Convert each line to a sibling list item' }}
+            </option>
+          </select>
+          <div class="hint">
+            {{ isZhLocale
+              ? '在列表项内粘贴多行纯文本时，默认从第 2 行起自动缩进为软换行续行；切换为“每行转为同级列表项”后会自动补齐 - / 递增编号（表格和代码块仍保持原样缩进）。'
+              : 'When pasting multi-line text inside a list item, lines 2+ align as soft breaks by default. Switch to sibling list items to prefix each line with - or incrementing numbers (tables and fenced code blocks stay intact).' }}
+          </div>
+        </section>
+
+        <section data-cat="basics" data-basics="preview">
+          <label>
+            {{ t('settings.renderStyle') }}
+            <select
+              :value="settings.renderStyle"
+              @change="settings.setRenderStyle(($event.target as HTMLSelectElement).value as 'default' | 'github')"
+            >
+              <option value="default">{{ t('settings.renderStyleDefault') }}</option>
+              <option value="github">{{ t('settings.renderStyleGithub') }}</option>
+            </select>
+          </label>
+          <div class="hint">{{ t('settings.renderStyleHint') }}</div>
+        </section>
+
+        <section data-cat="basics" data-basics="preview">
           <label>
             <input type="checkbox" :checked="settings.autoNumberHeadings" @change="settings.toggleAutoNumberHeadings()" />
             {{ t('settings.autoNumberHeadings') }}
@@ -1622,7 +1966,7 @@ function onSelectPdfFont(v: string) {
           <div class="hint">{{ t('settings.autoNumberHeadingsHint') }}</div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="preview">
           <label>
             <input type="checkbox" :checked="settings.showPdfPageBreaks" @change="settings.toggleShowPdfPageBreaks()" />
             {{ t('settings.showPdfPageBreaks') }}
@@ -1630,14 +1974,14 @@ function onSelectPdfFont(v: string) {
           <div class="hint">{{ t('settings.showPdfPageBreaksHint') }}</div>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>
             <input type="checkbox" :checked="settings.showOutline" @change="onToggleOutlineGlobal()" />
             {{ t('settings.showOutline') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>{{ t('settings.outlineSide') }}</label>
           <select
             :value="settings.outlineSide"
@@ -1648,7 +1992,7 @@ function onSelectPdfFont(v: string) {
           </select>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>{{ t('settings.outlineMarker') }}</label>
           <select
             :value="settings.outlineMarker"
@@ -1660,14 +2004,14 @@ function onSelectPdfFont(v: string) {
           </select>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>
             <input type="checkbox" :checked="settings.previewFitWidth" @change="settings.togglePreviewFitWidth()" />
             {{ t('settings.previewFitWidth') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>{{ t('settings.previewMaxWidth') }}: {{ settings.previewMaxWidth }}px</label>
           <input
             type="range"
@@ -1681,14 +2025,14 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.previewMaxWidthHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input type="checkbox" :checked="settings.limitEditorWidth" @change="settings.toggleLimitEditorWidth()" />
             {{ t('settings.limitEditorWidth') || 'Limit editor width (readable column)' }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input
               type="checkbox"
@@ -1700,7 +2044,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.codeBlockLineNumbersHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input
               type="checkbox"
@@ -1712,7 +2056,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.foldingHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input
               type="checkbox"
@@ -1724,7 +2068,62 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.codeBlockWrapHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <!-- #751 — Opt-in local fenced code block execution (default OFF) -->
+        <section data-cat="basics" data-basics="editor">
+          <label>
+            <input
+              type="checkbox"
+              :checked="settings.codeBlockRunEnabled"
+              @change="settings.toggleCodeBlockRunEnabled()"
+            />
+            {{ t('settings.codeBlockRunEnabled') }}
+          </label>
+          <p class="setting-hint">{{ t('settings.codeBlockRunEnabledHint') }}</p>
+          <div v-if="settings.codeBlockRunEnabled" class="setting-subrow" style="display:flex;gap:16px;margin-top:8px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:center;gap:6px;">
+              <span>{{ t('settings.codeBlockRunTimeout') }}</span>
+              <input
+                type="number"
+                min="1"
+                max="60"
+                style="width:68px;"
+                :value="settings.codeBlockRunTimeoutSec"
+                @change="settings.setCodeBlockRunTimeoutSec(Number(($event.target as HTMLInputElement).value))"
+              />
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;">
+              <span>{{ t('settings.codeBlockRunMaxLines') }}</span>
+              <input
+                type="number"
+                min="10"
+                max="2000"
+                step="10"
+                style="width:76px;"
+                :value="settings.codeBlockRunMaxLines"
+                @change="settings.setCodeBlockRunMaxLines(Number(($event.target as HTMLInputElement).value))"
+              />
+            </label>
+          </div>
+        </section>
+
+        <!-- #759 — Clean up unreferenced images & attachments under _assets/ -->
+        <section data-cat="basics" data-basics="editor">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <strong>{{ t('unusedAssets.title') }}</strong>
+              <p class="setting-hint" style="margin:2px 0 0;">{{ t('unusedAssets.subtitle') }}</p>
+            </div>
+            <button
+              type="button"
+              class="btn"
+              @click="openUnusedAssetsModal"
+            >
+              {{ t('unusedAssets.openBtn') }}
+            </button>
+          </div>
+        </section>
+
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input
               type="checkbox"
@@ -1736,7 +2135,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.explorerFullNamesHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input
               type="checkbox"
@@ -1748,7 +2147,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.explorerDoubleClickFoldersHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input
               type="checkbox"
@@ -1760,7 +2159,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.explorerFollowActiveHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input
               type="checkbox"
@@ -1772,7 +2171,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.explorerShowHiddenHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>
             <input
               type="checkbox"
@@ -1784,7 +2183,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.splitLiveSyncHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>
             <input
               type="checkbox"
@@ -1796,7 +2195,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.distinctSplitPanesHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="preview">
           <label>
             <input
               type="checkbox"
@@ -1808,7 +2207,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.markdownHardBreaksHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="preview">
           <label>
             <input
               type="checkbox"
@@ -1820,7 +2219,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.smartQuotesHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="preview">
           <label>
             <input
               type="checkbox"
@@ -1832,7 +2231,7 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.markdownAutoNumberHeadingsHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="preview">
           <label>
             <input
               type="checkbox"
@@ -1853,7 +2252,7 @@ function onSelectPdfFont(v: string) {
           />
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="appearance">
           <label>
             <input
               type="checkbox"
@@ -1865,14 +2264,14 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('reading.readingByDefaultOnMobileHint') }}</p>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input type="checkbox" :checked="settings.showFileTree" @change="settings.toggleFileTree()" />
             {{ t('settings.showFileTree') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input
               type="checkbox"
@@ -1883,7 +2282,7 @@ function onSelectPdfFont(v: string) {
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input
               type="checkbox"
@@ -1894,21 +2293,25 @@ function onSelectPdfFont(v: string) {
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="navigation">
           <label>
             <input type="checkbox" :checked="settings.showBacklinks" @change="settings.toggleBacklinks()" />
             {{ t('settings.showBacklinks') }}
           </label>
         </section>
 
-        <section data-cat="basics">
+        <section data-cat="basics" data-basics="layout">
           <label>
             <input type="checkbox" :checked="settings.showTagsPanel" @change="settings.toggleTagsPanel()" />
             {{ t('settings.showTagsPanel') }}
           </label>
+          <label style="margin-top: 6px;">
+            <input type="checkbox" :checked="settings.showSnippetsPanel" @change="settings.toggleSnippetsPanel()" />
+            {{ settings.language === 'zh' ? '显示右侧栏「代码片段」面板（支持内置变量与 :::alert-* 模板）' : 'Show Snippets panel in right sidebar (built-in variables & templates)' }}
+          </label>
         </section>
 
-        <section v-if="!isMobile()" data-cat="basics">
+        <section v-if="!isMobile()" data-cat="basics" data-basics="layout">
           <label>
             <input type="checkbox" :checked="settings.separateTabBarRow" @change="settings.toggleSeparateTabBarRow()" />
             {{ settings.language === 'zh' ? '独立标签栏行（将标签页置于顶栏下方独立一行）' : 'Separate Tab Bar Row (show tabs in a dedicated row below header)' }}
@@ -1919,7 +2322,78 @@ function onSelectPdfFont(v: string) {
           </label>
         </section>
 
-        <section v-if="isMobile()" data-cat="basics">
+        <!-- #694 — Toolbar visibility & layout controls grouped in Basics -> Layout -->
+        <section v-if="!isMobile()" data-cat="basics" data-basics="layout">
+          <label>
+            <input type="checkbox" :checked="settings.toolbarHidden" @change="settings.toggleToolbarHidden()" />
+            {{ t('settings.toolbarHidden') }}
+          </label>
+          <p class="setting-hint">{{ withChord('settings.toolbarHiddenHint', 'view.toggleToolbar') }}</p>
+          <label>
+            <input type="checkbox" :checked="settings.toolbarShowLabels" @change="settings.toggleToolbarShowLabels()" />
+            {{ settings.language === 'zh' ? '顶部工具栏按钮显示文字标签（搜索 / 导出 / 侧栏 / 更多）' : 'Show text labels on top toolbar buttons (Search / Export / Sidebar / More)' }}
+          </label>
+          <label v-if="winTitleBar">
+            <input type="checkbox" :checked="settings.toolbarInTitlebar" @change="settings.toggleToolbarInTitlebar()" />
+            {{ t('toolbarCustom.dockInTitlebar') }}
+          </label>
+          <div style="margin-top: 6px;">
+            <button type="button" class="btn-secondary" @click="openToolbarCustomize">
+              {{ t('toolbarCustom.title') }}
+            </button>
+          </div>
+        </section>
+
+        <!-- #671 — Window position restore behavior when partially off-screen -->
+        <section v-if="!isMobile()" data-cat="basics" data-basics="layout">
+          <label>{{ settings.language === 'zh' ? '窗口位置恢复策略' : 'Window Position Restore' }}</label>
+          <select
+            :value="settings.windowRestoreMode"
+            @change="settings.setWindowRestoreMode(($event.target as HTMLSelectElement).value as 'clamp' | 'keep' | 'center')"
+          >
+            <option value="clamp">{{ settings.language === 'zh' ? '超出屏幕时直接居中（无跳动）' : 'Center before showing if off-screen (no jump)' }}</option>
+            <option value="keep">{{ settings.language === 'zh' ? '始终保留上次关闭时的原位置' : 'Always keep exact last position' }}</option>
+            <option value="center">{{ settings.language === 'zh' ? '每次启动始终居中' : 'Always center on launch' }}</option>
+          </select>
+        </section>
+
+        <!-- #672 / #702 — Tab Groups & Auto-Open Sibling Files -->
+        <section data-cat="basics" data-basics="navigation">
+          <label>
+            <input type="checkbox" :checked="settings.autoGroupTabsByFolder" @change="settings.toggleAutoGroupTabsByFolder()" />
+            {{ settings.language === 'zh' ? '按所在目录自动归类标签组（浏览器风格可折叠标签组）' : 'Auto-group tabs by parent folder (collapsible tab groups)' }}
+          </label>
+        </section>
+
+        <section data-cat="basics" data-basics="navigation">
+          <label>{{ settings.language === 'zh' ? '打开文件时自动打开同目录其他文件' : 'Auto-open sibling files in same folder' }}</label>
+          <select
+            :value="settings.autoOpenSiblingFiles"
+            @change="settings.setAutoOpenSiblingFiles(($event.target as HTMLSelectElement).value as 'off' | 'all' | 'folders')"
+          >
+            <option value="off">{{ settings.language === 'zh' ? '关闭' : 'Off' }}</option>
+            <option value="all">{{ settings.language === 'zh' ? '全局启用（自动归入目录标签组）' : 'Enabled globally (grouped by folder)' }}</option>
+            <option value="folders">{{ settings.language === 'zh' ? '仅在指定文件夹启用' : 'Only in specific folders' }}</option>
+          </select>
+          <input
+            v-if="settings.autoOpenSiblingFiles === 'folders'"
+            type="text"
+            style="grid-column: 1 / -1; margin-top: 6px;"
+            :value="settings.autoOpenSiblingFolders"
+            :placeholder="settings.language === 'zh' ? '输入文件夹路径，多个用逗号分隔' : 'Comma-separated folder paths'"
+            @change="settings.setAutoOpenSiblingFolders(($event.target as HTMLInputElement).value)"
+          />
+          <input
+            v-if="settings.autoOpenSiblingFiles !== 'off'"
+            type="text"
+            style="grid-column: 1 / -1; margin-top: 6px;"
+            :value="settings.autoOpenSiblingExtensions"
+            :placeholder="settings.language === 'zh' ? '自动打开的文件后缀（默认 .md,.markdown,.txt）' : 'File extensions (default .md,.markdown,.txt)'"
+            @change="settings.setAutoOpenSiblingExtensions(($event.target as HTMLInputElement).value)"
+          />
+        </section>
+
+        <section v-if="isMobile()" data-cat="basics" data-basics="appearance">
           <label>
             <input type="checkbox" :checked="settings.mobileHideStatusBar" @change="settings.toggleMobileHideStatusBar()" />
             {{ settings.language === 'zh' ? '隐藏顶部状态栏留白（全屏紧凑模式）' : 'Hide top status bar inset (compact full-screen mode)' }}
@@ -1935,7 +2409,7 @@ function onSelectPdfFont(v: string) {
           </label>
           <p class="setting-hint">{{ t('settings.selectionBubbleHint') }}</p>
           <label style="margin-top: 8px;">
-            <input type="checkbox" :checked="settings.showFormattingBar" @change="settings.toggleFormattingBar()" />
+            <input type="checkbox" :checked="settings.formatBar || settings.showFormattingBar" @change="settings.toggleFormattingBar()" />
             {{ settings.language === 'zh' ? '显示顶部常驻格式工具栏（加粗、标题、列表、表格等）' : 'Show persistent top formatting toolbar (Bold, Headings, Lists, Table, etc.)' }}
           </label>
         </section>
@@ -2149,9 +2623,20 @@ function onSelectPdfFont(v: string) {
               style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px;"
             >
               <label style="margin: 0; display: flex; align-items: center; gap: 8px; flex: 1;">
-                <input type="checkbox" :checked="pl.enabled" @change="toggleUserPlugin(pl.id)" />
+                <input
+                  type="checkbox"
+                  :checked="pl.enabled && !isPluginPendingTrust(pl)"
+                  :disabled="isPluginPendingTrust(pl)"
+                  @change="toggleUserPlugin(pl.id)"
+                />
                 <span>
                   <strong>{{ pl.name }}</strong>
+                  <span
+                    v-if="isPluginPendingTrust(pl)"
+                    style="display: inline-block; margin-left: 6px; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(217, 119, 6, 0.14); color: #b45309; border: 1px solid rgba(217, 119, 6, 0.35);"
+                  >
+                    {{ isZhLocale ? '工作区插件 · 需信任批准' : 'Workspace · Trust required' }}
+                  </span>
                   <span v-if="pl.description" class="setting-hint" style="display: block; margin: 2px 0 0;">
                     {{ pl.description }}
                   </span>
@@ -2169,6 +2654,14 @@ function onSelectPdfFont(v: string) {
                   </span>
                 </span>
               </label>
+              <button
+                v-if="isPluginPendingTrust(pl)"
+                type="button"
+                style="font-size: 11px; padding: 2px 8px;"
+                @click="trustAndEnableUserPlugin(pl.id)"
+              >
+                {{ isZhLocale ? '信任并启用' : 'Trust & Enable' }}
+              </button>
               <button
                 type="button"
                 style="font-size: 11px; padding: 2px 8px;"
@@ -2541,6 +3034,22 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.attachmentCustomPathHint') }}</p>
         </section>
 
+        <section data-cat="writing">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <strong>{{ t('unusedAssets.title') }}</strong>
+              <p class="setting-hint" style="margin:2px 0 0;">{{ t('unusedAssets.subtitle') }}</p>
+            </div>
+            <button
+              type="button"
+              class="btn"
+              @click="openUnusedAssetsModal"
+            >
+              {{ t('unusedAssets.openBtn') }}
+            </button>
+          </div>
+        </section>
+
         <!-- 图床 / image upload (external image hosting) — like Typora / MarkText.
              Instead of (or alongside) copying a pasted image locally, upload it
              to an image host and insert the returned URL. -->
@@ -2675,7 +3184,33 @@ function onSelectPdfFont(v: string) {
             </section>
             <section data-cat="writing">
               <label>{{ t('settings.ghImagePathPrefix') }}</label>
-              <input class="img-field" type="text" :value="settings.ghImagePathPrefix" @change="settings.setImageUpload({ ghImagePathPrefix: ($event.target as HTMLInputElement).value })" placeholder="images/" />
+              <input class="img-field" type="text" :value="settings.ghImagePathPrefix" @input="settings.setImageUpload({ ghImagePathPrefix: ($event.target as HTMLInputElement).value })" placeholder="images/" />
+            </section>
+            <section data-cat="writing">
+              <label>{{ t('settings.ghImageDirTemplate') }}</label>
+              <input
+                class="img-field"
+                type="text"
+                :value="settings.ghImageDirTemplate"
+                @input="settings.setImageUpload({ ghImageDirTemplate: ($event.target as HTMLInputElement).value })"
+                placeholder="images/{y}/{m}/"
+              />
+            </section>
+            <section data-cat="writing">
+              <label>{{ t('settings.ghImageFilenameTemplate') }}</label>
+              <input
+                class="img-field"
+                type="text"
+                :value="settings.ghImageFilenameTemplate"
+                @input="settings.setImageUpload({ ghImageFilenameTemplate: ($event.target as HTMLInputElement).value })"
+                placeholder="{y}{m}{d}{h}{i}{s}{ms}-{origin}"
+              />
+              <p class="setting-hint">{{ t('settings.ghImageTemplateHint') }}</p>
+              <div class="gh-template-preview">
+                <span class="gh-template-preview__label">{{ t('settings.ghImageTemplatePreview') }}</span>
+                <code class="gh-template-preview__code">{{ ghImagePreview.key }}</code>
+                <code class="gh-template-preview__url">{{ ghImagePreview.url }}</code>
+              </div>
             </section>
             <section data-cat="writing">
               <label>{{ t('settings.ghImageCdn') }}</label>
@@ -2716,6 +3251,22 @@ function onSelectPdfFont(v: string) {
             </button>
             <button v-else class="kb-btn kb-btn--wide" @click="undoWriterPreset()">
               ✓ {{ t('settings.keysWriterUndo') }}
+            </button>
+          </div>
+          <div class="kb-clash kb-clash--neutral" data-preset="vscode">
+            <p class="kb-clash__title">{{ isZhLocale ? 'VS Code 风格快捷键方案' : 'VS Code Shortcut Preset' }}</p>
+            <p class="kb-clash__body">
+              {{
+                isZhLocale
+                  ? `将 ${vscodePresetKeys.palette} 设为命令面板、${vscodePresetKeys.bold} 设为加粗、${vscodePresetKeys.tree} 设为切换侧栏。`
+                  : `Bind ${vscodePresetKeys.palette} to Command Palette, ${vscodePresetKeys.bold} to Bold, and ${vscodePresetKeys.tree} to Toggle Sidebar.`
+              }}
+            </p>
+            <button v-if="!vscodePresetOn" class="kb-btn kb-btn--wide" @click="applyVscodePreset()">
+              {{ isZhLocale ? '一键应用 VS Code 风格快捷键' : 'Apply VS Code Preset' }}
+            </button>
+            <button v-else class="kb-btn kb-btn--wide" @click="undoVscodePreset()">
+              ✓ {{ isZhLocale ? '已应用 VS Code 风格（点击还原）' : 'VS Code Preset Active (Undo)' }}
             </button>
           </div>
           <div class="kb-clash kb-clash--neutral" data-preset="typora">
@@ -2798,9 +3349,46 @@ function onSelectPdfFont(v: string) {
             type="text"
             :value="settings.dailyNotesFormat"
             @input="settings.setDailyNotesFormat(($event.target as HTMLInputElement).value)"
-            placeholder="YYYY-MM-DD.md"
+            placeholder="YYYY/MM/YYYY-MM-DD.md"
             class="settings__field"
           />
+          <div class="settings__preset-chips">
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :class="{ 'is-active': settings.dailyNotesFormat === 'YYYY/MM/YYYY-MM-DD.md' }"
+              @click="settings.setDailyNotesFormat('YYYY/MM/YYYY-MM-DD.md')"
+            >
+              {{ lang === 'zh' ? '按年/月归类（YYYY/MM/YYYY-MM-DD.md）' : 'Year/Month (YYYY/MM/YYYY-MM-DD.md)' }}
+            </button>
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :class="{ 'is-active': settings.dailyNotesFormat === 'YYYY/YYYY-MM-DD.md' }"
+              @click="settings.setDailyNotesFormat('YYYY/YYYY-MM-DD.md')"
+            >
+              {{ lang === 'zh' ? '按年归类（YYYY/YYYY-MM-DD.md）' : 'Year (YYYY/YYYY-MM-DD.md)' }}
+            </button>
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :class="{ 'is-active': settings.dailyNotesFormat === 'YYYY-MM-DD.md' }"
+              @click="settings.setDailyNotesFormat('YYYY-MM-DD.md')"
+            >
+              {{ lang === 'zh' ? '平铺目录（YYYY-MM-DD.md）' : 'Flat (YYYY-MM-DD.md)' }}
+            </button>
+          </div>
+          <div class="settings__preset-chips" style="margin-top: 8px;">
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :disabled="organizingDaily"
+              @click="organizeDailyNotes"
+            >
+              {{ t('settings.dailyNotesOrganize') }}
+            </button>
+          </div>
+          <p class="setting-hint">{{ t('settings.dailyNotesOrganizeHint') }}</p>
         </section>
 
         <div data-cat="export"><CitationPickerSettings /></div>
@@ -2842,24 +3430,6 @@ function onSelectPdfFont(v: string) {
             <input type="checkbox" :checked="settings.focusMode" @change="settings.toggleFocusMode()" />
             {{ t('settings.focusMode') }}
           </label>
-          <label>
-            <input type="checkbox" :checked="settings.toolbarHidden" @change="settings.toggleToolbarHidden()" />
-            {{ t('settings.toolbarHidden') }}
-          </label>
-          <p class="setting-hint">{{ withChord('settings.toolbarHiddenHint', 'view.toggleToolbar') }}</p>
-          <label>
-            <input type="checkbox" :checked="settings.toolbarShowLabels" @change="settings.toggleToolbarShowLabels()" />
-            {{ settings.language === 'zh' ? '顶部工具栏按钮显示文字标签（搜索 / 导出 / 侧栏 / 更多）' : 'Show text labels on top toolbar buttons (Search / Export / Sidebar / More)' }}
-          </label>
-          <label v-if="winTitleBar">
-            <input type="checkbox" :checked="settings.toolbarInTitlebar" @change="settings.toggleToolbarInTitlebar()" />
-            {{ t('toolbarCustom.dockInTitlebar') }}
-          </label>
-          <div style="margin-top: 6px;">
-            <button type="button" class="btn-secondary" @click="openToolbarCustomize">
-              {{ t('toolbarCustom.title') }}
-            </button>
-          </div>
         </section>
 
         <section data-cat="writing">
@@ -3102,9 +3672,24 @@ function onSelectPdfFont(v: string) {
         </section>
 
         <section v-if="!isMobilePlatform && !masBuild" data-cat="advanced">
+          <div v-if="appVersion" class="setting-hint" style="margin-top: 0; margin-bottom: 8px; font-weight: 500;">
+            {{ isZhLocale ? `当前版本：SoloMD v${appVersion}` : `Current version: SoloMD v${appVersion}` }}
+          </div>
           <label>
             <input type="checkbox" :checked="settings.autoCheckUpdate" @change="settings.toggleAutoCheckUpdate()" />
             {{ t('settings.autoCheckUpdate') }}
+          </label>
+          <label style="margin-top: 6px;">
+            <input
+              type="checkbox"
+              :checked="settings.autoRelaunchAfterUpdate"
+              @change="settings.toggleAutoRelaunchAfterUpdate()"
+            />
+            {{
+              settings.language?.startsWith('zh')
+                ? '升级安装完成后自动重启并恢复上次打开的文档与状态'
+                : 'Automatically relaunch and restore open tabs & state after update'
+            }}
           </label>
           <div class="row" style="gap: 8px; align-items: center; margin-top: 8px;">
             <button :disabled="checkingUpdate" @click="manualCheckUpdate">
@@ -3125,24 +3710,11 @@ function onSelectPdfFont(v: string) {
           </div>
         </section>
 
-        <section data-cat="advanced">
-          <label>{{ t('settings.customCss') }}</label>
+        <section v-if="!IS_APP_STORE_BUILD && !isMobile" data-cat="advanced">
+          <label>DevTools</label>
           <div class="row" style="gap: 8px; align-items: center; flex-wrap: wrap;">
-            <button @click="pickCustomCss">{{ t('settings.pickCss') }}</button>
-            <button v-if="!IS_APP_STORE_BUILD" @click="openThemeMarketplace">{{ t('themes.browseBtn') }}</button>
-            <button v-if="!IS_APP_STORE_BUILD && !isMobile" type="button" @click="invoke('open_devtools_window').catch(() => {})">DevTools (F12)</button>
-            <button v-if="settings.customCssPath" @click="settings.setCustomCssPath('')">{{ t('settings.clear') }}</button>
+            <button type="button" @click="invoke('open_devtools_window').catch(() => {})">DevTools (F12)</button>
           </div>
-          <div v-if="settings.customCssPath" class="css-path-row" style="font-size: 11px; color: var(--text-faint); word-break: break-all; margin-top: 4px;">
-            <span>{{ settings.customCssPath }}</span>
-            <button type="button" class="refresh-css-btn" :title="t('settings.refreshCss')" :aria-label="t('settings.refreshCss')" :disabled="isCssRefreshing" @click="refreshCustomCss">
-              <svg :class="{ 'is-spinning': isCssRefreshing }" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
-                <path d="M21 3v5h-5" />
-              </svg>
-            </button>
-          </div>
-          <p v-if="!IS_APP_STORE_BUILD" class="setting-hint">{{ t('themes.browseHint') }}</p>
         </section>
 
         <section data-cat="advanced">
@@ -3410,6 +3982,49 @@ function onSelectPdfFont(v: string) {
   background: color-mix(in srgb, #f59e0b 12%, var(--fill-1));
   border-color: color-mix(in srgb, #f59e0b 35%, transparent);
 }
+.settings__nav-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 2px 4px 0;
+}
+.settings__nav-version {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-3);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.settings__nav-version:hover {
+  color: var(--text-1, var(--text));
+  background: var(--fill-1);
+}
+.settings__nav-update-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  color: var(--accent-text, var(--accent));
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.settings__nav-update-btn:hover:not(:disabled) {
+  background: var(--fill-1);
+  text-decoration: underline;
+}
+.settings__nav-update-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .settings__supporter-guide {
   display: flex;
   align-items: center;
@@ -3608,6 +4223,15 @@ function onSelectPdfFont(v: string) {
 .settings__body[data-active-cat="advanced"] > section[data-cat="advanced"],
 .settings__body[data-searching] > section[data-cat] {
   display: grid;
+}
+
+.settings__body[data-active-cat="basics"][data-active-basics="appearance"] > [data-cat="basics"]:not([data-basics="appearance"]),
+.settings__body[data-active-cat="basics"][data-active-basics="typography"] > [data-cat="basics"]:not([data-basics="typography"]),
+.settings__body[data-active-cat="basics"][data-active-basics="editor"] > [data-cat="basics"]:not([data-basics="editor"]),
+.settings__body[data-active-cat="basics"][data-active-basics="preview"] > [data-cat="basics"]:not([data-basics="preview"]),
+.settings__body[data-active-cat="basics"][data-active-basics="layout"] > [data-cat="basics"]:not([data-basics="layout"]),
+.settings__body[data-active-cat="basics"][data-active-basics="navigation"] > [data-cat="basics"]:not([data-basics="navigation"]) {
+  display: none !important;
 }
 
 /* ── search ──────────────────────────────────────────────────────────── */
@@ -3991,6 +4615,14 @@ select:focus {
   width: 76px;
   font-variant-numeric: tabular-nums;
 }
+/* #717 — Segmented button rows share the inline right-hand grid slot of
+   .settings__field without inheriting text-input background/padding/height. */
+.settings__field--seg {
+  height: auto;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+}
 select {
   width: 100%;
   appearance: none;
@@ -4299,5 +4931,73 @@ input[type='range']:disabled {
 }
 .ds-modal.settings-modal .settings__body > div[data-cat] :is(h3, h4) {
   text-align: left;
+}
+.ds-modal.settings-modal .settings-modal__title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.ds-modal.settings-modal .settings-modal__device-id {
+  font-size: 11px;
+  font-weight: 400;
+  font-family: var(--font-mono);
+  color: var(--text-3);
+  opacity: 0.72;
+  letter-spacing: 0.01em;
+  user-select: text;
+  white-space: nowrap;
+}
+.ds-modal.settings-modal .settings__preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ds-modal.settings-modal .settings__preset-chip {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, var(--bg));
+  color: var(--text-2);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.ds-modal.settings-modal .settings__preset-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.ds-modal.settings-modal .settings__preset-chip.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  font-weight: 600;
+}
+.ds-modal.settings-modal .gh-template-preview {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, var(--bg-elev));
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ds-modal.settings-modal .gh-template-preview__label {
+  font-size: 11px;
+  color: var(--text-faint, var(--text-3));
+}
+.ds-modal.settings-modal .gh-template-preview__code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  word-break: break-all;
+}
+.ds-modal.settings-modal .gh-template-preview__url {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-faint, var(--text-3));
+  word-break: break-all;
 }
 </style>

@@ -10,6 +10,21 @@
 @import "./scrollbars.css";
 @import "./find.css";
 
+/* #662 — Uniform font for circled numbers ①–⑳ (U+2460–24FF, U+3251–32BF):
+   Windows Microsoft YaHei only covers ①–⑩ (GB2312), causing ⑪–⑳ to fall back
+   to tiny glyphs in Segoe UI Symbol. Scoping a single font to enclosed
+   alphanumerics guarantees identical size across ①–⑳ on every platform. */
+@font-face {
+  font-family: "SoloMD Circled";
+  src: local("PingFang SC"),
+    local("Hiragino Kaku Gothic ProN"),
+    local("Yu Gothic UI"),
+    local("Meiryo"),
+    local("Noto Sans CJK SC"),
+    local("Segoe UI Symbol");
+  unicode-range: U+2460-24FF, U+3251-325F, U+32B1-32BF;
+}
+
 :root {
   /* v4.3.0 issue #78 — tell native form controls (most importantly
      <select>) to render in the LIGHT palette by default. Without this,
@@ -91,7 +106,7 @@
      overrode Windows YaHei everywhere with the (deliberately soft,
      handwritten) LXGW glyphs and made the UI look thin/blurry — see
      issue #43. */
-  --font-ui: system-ui, -apple-system, BlinkMacSystemFont,
+  --font-ui: "SoloMD Circled", system-ui, -apple-system, BlinkMacSystemFont,
     "Segoe UI Variable Text", "Segoe UI",
     "PingFang SC", "PingFang TC", "Hiragino Sans GB", "Heiti SC",
     "Microsoft YaHei UI", "Microsoft YaHei", "Inter", Roboto, "Helvetica Neue", sans-serif,
@@ -873,9 +888,59 @@ mark.ps-mark.ps-mark--current {
 .md-callout--caution { border-left-color: #c93c37; }
 .md-callout--caution::before { content: '🛑 Caution'; color: #c93c37; }
 
+/* #837 — Obsidian Markdown note / heading / block transclusion cards */
+.md-note-embed-card {
+  border-left: 3px solid var(--accent, #2563eb);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg-hover, rgba(127, 127, 127, 0.06)) 75%, transparent);
+  padding: 10px 14px;
+  margin: 0.9em 0;
+}
+.md-note-embed-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--hairline, var(--border));
+  font-size: 0.85em;
+  color: var(--text-muted, #6b7280);
+}
+.md-note-embed-card__title {
+  font-weight: 600;
+  color: var(--accent-text, var(--accent, #2563eb));
+  text-decoration: none;
+  cursor: pointer;
+}
+.md-note-embed-card__title:hover {
+  text-decoration: underline;
+}
+.md-note-embed-card__body > :first-child {
+  margin-top: 0;
+}
+.md-note-embed-card__body > :last-child {
+  margin-bottom: 0;
+}
+.md-note-embed-card--missing {
+  border-left-color: #d97706;
+  background: color-mix(in srgb, #f59e0b 8%, var(--bg));
+}
+.md-note-embed-card__notice {
+  font-size: 0.9em;
+  color: var(--text-muted, #6b7280);
+}
+
+/* #712 — Only suppress bullet markers on actual `.task-list-item` rows so mixed
+   unordered + task lists (including inside blockquotes) keep bullets on plain `- ` items. */
 .contains-task-list {
-  list-style: none;
   padding-left: 1.25rem;
+}
+.contains-task-list > li.task-list-item {
+  list-style: none;
+}
+.contains-task-list > li:not(.task-list-item) {
+  list-style: disc;
 }
 .task-list-item {
   position: relative;
@@ -1033,12 +1098,42 @@ div.mermaidTooltip {
     height: auto !important;
     overflow: visible !important;
   }
+  /* #790 — WebView2 / Chromium paints the @page margin area from <html>'s
+   * `color-scheme` and canvas background. When the app is in dark mode, :root
+   * sets `color-scheme: dark`, which left dark margins around printed PDF
+   * pages even when light printing was selected. Force light canvas + white
+   * background on both html and body for light print. */
+  html.solomd-printing.solomd-printing--light,
+  html.solomd-printing.solomd-printing--light body.solomd-printing {
+    color-scheme: light !important;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+  }
+  html.solomd-printing.solomd-printing--dark,
+  html.solomd-printing.solomd-printing--dark body.solomd-printing {
+    color-scheme: dark !important;
+    background: #1f1e1b !important;
+    background-color: #1f1e1b !important;
+    color: #e6e1d8 !important;
+  }
   /* A table that runs onto the next page repeats its header row there, and a
    * row is never split between two pages. */
   body.solomd-printing .solomd-print-content thead {
     display: table-header-group;
   }
   body.solomd-printing .solomd-print-content tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  /* #823 — Keep images at natural size proportionally bounded within printable
+   * page width/height, without forcibly halving Retina screenshots or slicing
+   * images mid-page. */
+  body.solomd-printing .solomd-print-content img {
+    width: auto;
+    max-width: 100%;
+    height: auto;
+    max-height: 230mm;
     break-inside: avoid;
     page-break-inside: avoid;
   }
@@ -1298,6 +1393,110 @@ body.solomd-printing--dark {
   border-color: var(--accent);
   outline: none;
 }
+/* #751 — Opt-in fenced code block Run button & collapsible output panel */
+.code-block-shell--runnable > pre {
+  padding-right: 148px;
+}
+.code-run-button {
+  position: absolute;
+  z-index: 1;
+  top: 8px;
+  right: 68px;
+  min-width: 56px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  color: var(--text-muted);
+  font: 12px/1 var(--font-ui);
+  cursor: pointer;
+  opacity: 0.82;
+  transition: opacity 0.15s, color 0.15s, border-color 0.15s;
+}
+.code-run-button:hover:not(:disabled),
+.code-run-button:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+  border-color: var(--accent);
+  outline: none;
+}
+.code-run-button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.code-run-output {
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-elev);
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.code-run-output__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--fill-1);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+}
+.code-run-output__status.is-ok {
+  color: var(--ok, #16a34a);
+  font-weight: 600;
+}
+.code-run-output__status.is-error {
+  color: var(--danger, #dc2626);
+  font-weight: 600;
+}
+.code-run-output__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.code-run-output__btn {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text-2);
+  font: 11px/1.3 var(--font-ui);
+  cursor: pointer;
+}
+.code-run-output__btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.code-run-output__body {
+  max-height: 280px;
+  overflow: auto;
+  padding: 8px 10px;
+}
+.code-run-output__body.is-collapsed {
+  display: none;
+}
+.code-run-output__stdout,
+.code-run-output__stderr {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: transparent;
+  padding: 0;
+  font-size: inherit;
+  line-height: 1.5;
+}
+.code-run-output__stderr {
+  color: var(--danger, #dc2626);
+  margin-top: 4px;
+}
+.code-run-output__empty {
+  color: var(--text-3);
+  font-style: italic;
+}
 
 /* #271 — short table cells (tagged by markdown.ts `table_short_cells`) stay on
    one line. Global, not preview-scoped: live edit renders the same table HTML
@@ -1311,4 +1510,28 @@ body.solomd-printing--dark {
 ::highlight(settings-search) {
   background-color: color-mix(in srgb, var(--accent) 38%, transparent);
   color: inherit;
+}
+
+/* #825 — Obsidian ^blockid anchor pill & brief jump highlight pulse */
+.md-block-id {
+  margin-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.78em;
+  color: var(--text-3);
+  opacity: 0.62;
+  user-select: text;
+}
+.md-jump-highlight {
+  animation: solomd-jump-pulse 1.8s ease-out;
+  border-radius: 4px;
+}
+@keyframes solomd-jump-pulse {
+  0% {
+    background-color: color-mix(in srgb, var(--accent) 34%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: none;
+  }
 }

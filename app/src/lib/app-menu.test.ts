@@ -72,7 +72,7 @@ const find = (menus: TopMenu[], id: string) =>
 /** Palette commands (useCommands) the menus added for coverage. */
 const PALETTE_MENU_IDS = [
   // File
-  'capture.quick', 'daily.openYesterday', 'daily.openTomorrow', 'image.uploadLocalImages',
+  'capture.quick', 'daily.openYesterday', 'daily.openTomorrow', 'image.uploadLocalImages', 'image.consolidateLocalImages', 'workspace.cleanUnusedAssets',
   'export.epub', 'export.odt', 'export.latex', 'export.rtf', 'export.pandocCustom',
   'export.copyPlain', 'export.copyImage', 'inbox.open', 'inbox.organizeAndAdvance',
   'sync.pullNow', 'sync.pushNow', 'sync.copyShareLink', 'note.copyGitUrl',
@@ -85,12 +85,12 @@ const PALETTE_MENU_IDS = [
   'tile.closePane', 'bases.open', 'views.create', 'type.create', 'tags.refresh',
   // View
   'view.toggleBacklinks', 'view.relationships', 'view.toggleNeighborhood', 'view.toggleTagsPanel',
-  'view.toggleTasksPanel', 'view.toggleTypesPanel', 'view.toggleHistoryPanel', 'views.toggle',
+  'view.toggleTasksPanel', 'view.toggleSnippets', 'view.toggleTypesPanel', 'view.toggleHistoryPanel', 'views.toggle',
   'view.toggleAgentPanel', 'view.resetSidebarPanes', 'view.toggleWrap', 'view.toggleLineNumbers',
   'theme.customCss', 'theme.clearCustomCss',
   'fold.level1', 'fold.level2', 'fold.level3', 'fold.level4', 'fold.level5', 'fold.level6',
   // Help
-  'help.welcomeTour',
+  'help.tourWelcome', 'help.tourSyntax', 'help.tourLiveEdit', 'help.tourSlideshow',
 ];
 
 /** The submenu (any depth) with this id. */
@@ -156,7 +156,7 @@ test('every menu id is something App.vue can dispatch', () => {
   const menuOnly = new Set([
     'file.openFolder', 'file.autoSave', 'recent.clear', 'recent.none', 'view.darkMode',
     'view.zoomPreviewIn', 'view.zoomPreviewOut', 'view.zoomPreviewReset', 'help.shortcuts', 'help.cli',
-    'help.checkUpdate', 'help.about', 'edit.find', 'edit.replace', 'edit.undo', 'edit.redo', 'edit.cut', 'edit.copy',
+    'help.checkUpdate', 'help.about', 'help.openLogDir', 'help.exportLogs', 'edit.find', 'edit.replace', 'edit.undo', 'edit.redo', 'edit.cut', 'edit.copy',
     'edit.paste', 'edit.selectAll', 'insert.mathBlock', 'insert.mathInline', 'insert.table',
     'insert.mermaid', 'insert.hr',
     // palette commands

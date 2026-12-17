@@ -11,13 +11,20 @@ import { useExport } from './useExport';
 import { useToastsStore } from '../stores/toasts';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { openNewWindow } from '../lib/new-window';
-import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
+import { open as openFileDialog, confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import {
+  classifySyncAuthIssue,
+  clearSyncAuthIssue,
+  openSyncSettingsForIssue,
+  reportSyncAuthIssue,
+  type SyncIssueChannel,
+} from '../lib/sync-auth-guide';
 // opencc-js + pinyin-pro are dictionaries, not code; loading them at startup
 // cost every launch for a command most users never run.
 const loadChineseConvert = () => import('../lib/chinese-convert');
 import { cleanAIArtifacts, stripMarkdownToPlain } from '../lib/clean-ai';
-import { openWelcomeTour } from '../lib/welcome-tour';
+import { openWelcomeTour, openWelcomeTourDoc } from '../lib/welcome-tour';
 import { formatMarkdown } from '../lib/markdown-format';
 import { openPath } from '@tauri-apps/plugin-opener';
 import { useDailyNotes } from './useDailyNotes';
@@ -35,7 +42,7 @@ import { useGithubSyncStore } from '../stores/githubSync';
 import { useGithubSync } from './useGithubSync';
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
 import { hasGitBackend } from '../lib/platform';
-import { getUserPlugins, runUserTransform } from '../lib/user-plugins';
+import { getUserPlugins, isPluginPendingTrust, runUserTransform } from '../lib/user-plugins';
 
 export interface Command {
   id: string;
@@ -68,6 +75,32 @@ export function useCommands(): Command[] {
   const ws = useWorkspaceStore();
   const ghSync = useGithubSyncStore();
   const ghSyncOps = useGithubSync();
+
+  /** #835 — Guide users directly to the right Sync settings sub-tab on auth/passphrase/dir failures. */
+  async function guideManualSyncAuthError(
+    channel: SyncIssueChannel,
+    err: unknown,
+    provider?: string,
+  ): Promise<boolean> {
+    const issue = classifySyncAuthIssue(channel, err, provider);
+    if (!issue) return false;
+    reportSyncAuthIssue(issue);
+    const isZh = settings.language === 'zh';
+    const title = isZh ? issue.titleZh : issue.titleEn;
+    const body = isZh ? issue.detailZh : issue.detailEn;
+    const okLabel = isZh ? issue.actionLabelZh : issue.actionLabelEn;
+    const cancelLabel = isZh ? '稍后处理' : 'Later';
+    const goFix = await confirmDialog(body, {
+      title,
+      kind: 'warning',
+      okLabel,
+      cancelLabel,
+    }).catch(() => window.confirm(`${title}\n\n${body}`));
+    if (goFix) {
+      openSyncSettingsForIssue(issue);
+    }
+    return true;
+  }
 
   /** Heading folding runs inside the editor component; the focused pane picks
    *  the event up (same routing as find). */
@@ -165,7 +198,7 @@ export function useCommands(): Command[] {
 
   function buildUserPluginCommands(): Command[] {
     return getUserPlugins()
-      .filter((p) => p.enabled && Array.isArray(p.transforms))
+      .filter((p) => p.enabled && !isPluginPendingTrust(p) && Array.isArray(p.transforms))
       .flatMap((plugin) =>
         (plugin.transforms || []).map((tf) => ({
           id: `plugin.${plugin.id}.${tf.id}`,
@@ -182,6 +215,7 @@ export function useCommands(): Command[] {
                 title: t.fileName,
                 filePath: t.filePath,
                 capabilities: plugin.capabilities,
+                plugin,
               });
               if (res.content !== t.content) {
                 tabs.setContent(t.id, res.content);
@@ -373,7 +407,45 @@ export function useCommands(): Command[] {
       title: 'Search in Folder…',
       shortcut: kb('search.global'),
       hint: 'Search across all .md / .txt files in the open folder',
-      run: () => window.dispatchEvent(new CustomEvent('solomd:open-global-search')),
+      run: () => window.dispatchEvent(new CustomEvent('solomd:open-global-search', { detail: { showOnly: true } })),
+    },
+    {
+      id: 'editor.findNext',
+      title: 'Find Next',
+      shortcut: kb('editor.findNext'),
+      run: () => {
+        if (
+          (settings.viewMode === 'preview' || settings.viewMode === 'reading') &&
+          tabs.activeTab?.language === 'markdown'
+        ) {
+          window.dispatchEvent(
+            new CustomEvent('solomd:preview-search', { detail: { paneId: tiles.focusedPaneId, step: 1 } }),
+          );
+          return;
+        }
+        window.dispatchEvent(
+          new CustomEvent('solomd:editor-find', { detail: { paneId: tiles.focusedPaneId, step: 1 } }),
+        );
+      },
+    },
+    {
+      id: 'editor.findPrev',
+      title: 'Find Previous',
+      shortcut: kb('editor.findPrev'),
+      run: () => {
+        if (
+          (settings.viewMode === 'preview' || settings.viewMode === 'reading') &&
+          tabs.activeTab?.language === 'markdown'
+        ) {
+          window.dispatchEvent(
+            new CustomEvent('solomd:preview-search', { detail: { paneId: tiles.focusedPaneId, step: -1 } }),
+          );
+          return;
+        }
+        window.dispatchEvent(
+          new CustomEvent('solomd:editor-find', { detail: { paneId: tiles.focusedPaneId, step: -1 } }),
+        );
+      },
     },
 
     {
@@ -682,6 +754,15 @@ export function useCommands(): Command[] {
     },
 
     {
+      id: 'image.consolidateLocalImages',
+      title: 'Consolidate Note Images to Attachments Folder…',
+      hint: 'Move temp images and copy external local images into this note’s configured attachments folder',
+      run: () => {
+        void files.consolidateActiveNoteImages();
+      },
+    },
+
+    {
       id: 'format.markdown',
       title: 'Format Markdown (Prettier)',
       shortcut: kb('format.markdown'),
@@ -751,6 +832,12 @@ export function useCommands(): Command[] {
     { id: 'export.copyPlain', title: 'Copy as Plain Text', run: () => exporter.copyAsPlainText() },
     { id: 'export.copyMd', title: 'Copy as Markdown', shortcut: kb('export.copyMd'), run: () => exporter.copyAsMarkdown() },
     { id: 'export.copyImage', title: 'Copy as Image (PNG)', run: () => exporter.copyAsImage() },
+    {
+      id: 'workspace.cleanUnusedAssets',
+      title: 'Clean Up Unused Images & Attachments…',
+      hint: 'Scan attachment folders (_assets, *.assets, assets, attachments, images, custom) & loose images for unreferenced files — 清理未引用的图片与附件',
+      run: () => window.dispatchEvent(new CustomEvent('solomd:open-unused-assets')),
+    },
 
     {
       id: 'daily.openToday',
@@ -785,6 +872,12 @@ export function useCommands(): Command[] {
       title: 'View: Toggle Saved Views Panel',
       hint: 'Show / hide the Saved Views section in the left sidebar',
       run: () => settings.toggleViewsPanel(),
+    },
+    {
+      id: 'view.toggleSnippets',
+      title: 'View: Toggle Snippets Panel',
+      hint: 'Show / hide the Snippets panel in the sidebar',
+      run: () => settings.toggleSnippetsPanel(),
     },
     {
       id: 'views.create',
@@ -888,14 +981,18 @@ export function useCommands(): Command[] {
             remotePath: settings.webdavRemotePath,
             encrypted: settings.webdavEncrypted,
             passphrase: settings.webdavPassphrase,
+            triggerReason: '客户端手工执行同步上传',
           });
+          clearSyncAuthIssue('webdav');
           toasts.success(
             settings.language === 'zh'
               ? `WebDAV 上传完成（共上传 ${res.uploaded} 个文件）`
               : `WebDAV upload complete (${res.uploaded} files uploaded)`,
           );
         } catch (e) {
-          toasts.warning(`WebDAV: ${e}`);
+          if (!(await guideManualSyncAuthError('webdav', e))) {
+            toasts.warning(`WebDAV: ${e}`);
+          }
         }
       },
     },
@@ -915,7 +1012,7 @@ export function useCommands(): Command[] {
         }
         try {
           const { invoke } = await import('@tauri-apps/api/core');
-          const res = await invoke<{ downloaded: number }>('webdav_pull_workspace', {
+          const res = await invoke<{ downloaded: number; message?: string }>('webdav_pull_workspace', {
             workspace: ws.currentFolder,
             url: settings.webdavUrl,
             username: settings.webdavUsername,
@@ -923,15 +1020,27 @@ export function useCommands(): Command[] {
             remotePath: settings.webdavRemotePath,
             encrypted: settings.webdavEncrypted,
             passphrase: settings.webdavPassphrase,
+            autoWorkspaceSubdir: settings.webdavAutoSubdir,
+            categorizeFiles: settings.webdavCategorizeFiles,
+            maxVersions: settings.syncMaxVersions,
+            triggerReason: '客户端手工执行同步下载',
           });
+          clearSyncAuthIssue('webdav');
           window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
+          window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
           toasts.success(
-            settings.language === 'zh'
-              ? `WebDAV 下载完成（共更新 ${res.downloaded} 个文件）`
-              : `WebDAV download complete (${res.downloaded} files updated)`,
+            res.message ||
+              (settings.language === 'zh'
+                ? `WebDAV 下载完成（共更新 ${res.downloaded} 个文件）`
+                : `WebDAV download complete (${res.downloaded} files updated)`),
           );
+          if (/(?:冲突|conflict)/i.test(res.message || '')) {
+            window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+          }
         } catch (e) {
-          toasts.warning(`WebDAV: ${e}`);
+          if (!(await guideManualSyncAuthError('webdav', e))) {
+            toasts.warning(`WebDAV: ${e}`);
+          }
         }
       },
     },
@@ -941,15 +1050,241 @@ export function useCommands(): Command[] {
       hint: 'Configure WebDAV server URL, credentials, and remote directory',
       run: () => window.dispatchEvent(new CustomEvent('solomd:open-settings', { detail: { section: 'sync' } })),
     },
+    {
+      id: 'sync.cloudApiPush',
+      title: 'Cloud Drive API: Upload to Cloud Server',
+      hint: 'Upload the current workspace directly via the configured Cloud Drive API',
+      run: async () => {
+        if (!ws.currentFolder) {
+          toasts.warning(settings.language === 'zh' ? '请先打开一个工作区文件夹' : 'Open a workspace folder first');
+          return;
+        }
+        const token =
+          settings.cloudApiProvider === 'r2'
+            ? settings.cloudR2Endpoint.trim() &&
+              settings.cloudR2Bucket.trim() &&
+              settings.cloudR2AccessKeyId.trim() &&
+              settings.cloudR2SecretAccessKey.trim()
+              ? JSON.stringify({
+                  endpoint: settings.cloudR2Endpoint.trim(),
+                  bucket: settings.cloudR2Bucket.trim(),
+                  access_key_id: settings.cloudR2AccessKeyId.trim(),
+                  secret_access_key: settings.cloudR2SecretAccessKey.trim(),
+                })
+              : ''
+            : settings.cloudApiToken.trim();
+        if (!token) {
+          window.dispatchEvent(new CustomEvent('solomd:open-settings', { detail: { section: 'sync' } }));
+          toasts.info(
+            settings.language === 'zh'
+              ? '请先在设置 › 同步中配置网盘直连 API 凭据'
+              : 'Configure your Cloud Drive API credentials in Settings › Sync first',
+          );
+          return;
+        }
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const res = await invoke<{ uploaded: number; message: string }>('cloud_api_push_workspace', {
+            workspace: ws.currentFolder,
+            provider: settings.cloudApiProvider,
+            accessToken: token,
+            remotePath: settings.cloudApiRemotePath || '/SoloMD',
+            passphrase: settings.cloudApiPassphrase,
+            syncMode: settings.cloudApiSyncMode,
+            encrypted: settings.cloudApiEncrypted,
+            autoWorkspaceSubdir: settings.cloudApiAutoSubdir,
+            categorizeFiles: settings.cloudApiCategorizeFiles,
+            maxVersions: settings.syncMaxVersions,
+            triggerReason: '客户端手工执行同步上传',
+          });
+          clearSyncAuthIssue('cloud_api');
+          window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+          toasts.success(res.message);
+        } catch (e) {
+          if (!(await guideManualSyncAuthError('cloud_api', e, settings.cloudApiProvider))) {
+            toasts.warning(`Cloud API: ${e}`);
+          }
+        }
+      },
+    },
+    {
+      id: 'sync.cloudApiPull',
+      title: 'Cloud Drive API: Download from Cloud Server',
+      hint: 'Download and restore the current workspace from the configured Cloud Drive API',
+      run: async () => {
+        if (!ws.currentFolder) {
+          toasts.warning(settings.language === 'zh' ? '请先打开一个工作区文件夹' : 'Open a workspace folder first');
+          return;
+        }
+        const token =
+          settings.cloudApiProvider === 'r2'
+            ? settings.cloudR2Endpoint.trim() &&
+              settings.cloudR2Bucket.trim() &&
+              settings.cloudR2AccessKeyId.trim() &&
+              settings.cloudR2SecretAccessKey.trim()
+              ? JSON.stringify({
+                  endpoint: settings.cloudR2Endpoint.trim(),
+                  bucket: settings.cloudR2Bucket.trim(),
+                  access_key_id: settings.cloudR2AccessKeyId.trim(),
+                  secret_access_key: settings.cloudR2SecretAccessKey.trim(),
+                })
+              : ''
+            : settings.cloudApiToken.trim();
+        if (!token) {
+          window.dispatchEvent(new CustomEvent('solomd:open-settings', { detail: { section: 'sync' } }));
+          toasts.info(
+            settings.language === 'zh'
+              ? '请先在设置 › 同步中配置网盘直连 API 凭据'
+              : 'Configure your Cloud Drive API credentials in Settings › Sync first',
+          );
+          return;
+        }
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const res = await invoke<{ downloaded: number; message: string }>('cloud_api_pull_workspace', {
+            workspace: ws.currentFolder,
+            provider: settings.cloudApiProvider,
+            accessToken: token,
+            remotePath: settings.cloudApiRemotePath || '/SoloMD',
+            passphrase: settings.cloudApiPassphrase,
+            syncMode: settings.cloudApiSyncMode,
+            encrypted: settings.cloudApiEncrypted,
+            autoWorkspaceSubdir: settings.cloudApiAutoSubdir,
+            categorizeFiles: settings.cloudApiCategorizeFiles,
+            maxVersions: settings.syncMaxVersions,
+            triggerReason: '客户端手工执行同步下载',
+          });
+          clearSyncAuthIssue('cloud_api');
+          window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
+          window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+          toasts.success(res.message);
+          if (/(?:冲突|conflict)/i.test(res.message || '')) {
+            window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+          }
+        } catch (e) {
+          if (!(await guideManualSyncAuthError('cloud_api', e, settings.cloudApiProvider))) {
+            toasts.warning(`Cloud API: ${e}`);
+          }
+        }
+      },
+    },
+    {
+      id: 'sync.cloudVaultPush',
+      title: 'Local Cloud Folder: Upload to Sync Folder',
+      hint: 'Upload the current workspace to the configured local cloud sync directory',
+      run: async () => {
+        if (!ws.currentFolder) {
+          toasts.warning(settings.language === 'zh' ? '请先打开一个工作区文件夹' : 'Open a workspace folder first');
+          return;
+        }
+        if (!settings.cloudVaultDir.trim()) {
+          window.dispatchEvent(new CustomEvent('solomd:open-settings', { detail: { section: 'sync' } }));
+          toasts.info(
+            settings.language === 'zh'
+              ? '请先在设置 › 同步中配置本地网盘同步目录'
+              : 'Configure your local cloud sync folder in Settings › Sync first',
+          );
+          return;
+        }
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const res = await invoke<{ uploaded: number; message: string }>('cloud_vault_push_workspace', {
+            workspace: ws.currentFolder,
+            vaultDir: settings.cloudVaultDir,
+            passphrase: settings.cloudVaultPassphrase,
+            encrypted: settings.cloudVaultEncrypted,
+            autoWorkspaceSubdir: settings.cloudVaultAutoSubdir,
+            categorizeFiles: settings.cloudVaultCategorizeFiles,
+            maxVersions: settings.syncMaxVersions,
+            triggerReason: '客户端手工执行同步上传',
+          });
+          clearSyncAuthIssue('local_vault');
+          window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+          toasts.success(res.message);
+        } catch (e) {
+          if (!(await guideManualSyncAuthError('local_vault', e))) {
+            toasts.warning(`Cloud Folder: ${e}`);
+          }
+        }
+      },
+    },
+    {
+      id: 'sync.cloudVaultPull',
+      title: 'Local Cloud Folder: Restore from Sync Folder',
+      hint: 'Restore the current workspace from the configured local cloud sync directory',
+      run: async () => {
+        if (!ws.currentFolder) {
+          toasts.warning(settings.language === 'zh' ? '请先打开一个工作区文件夹' : 'Open a workspace folder first');
+          return;
+        }
+        if (!settings.cloudVaultDir.trim()) {
+          window.dispatchEvent(new CustomEvent('solomd:open-settings', { detail: { section: 'sync' } }));
+          toasts.info(
+            settings.language === 'zh'
+              ? '请先在设置 › 同步中配置本地网盘同步目录'
+              : 'Configure your local cloud sync folder in Settings › Sync first',
+          );
+          return;
+        }
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const res = await invoke<{ downloaded: number; message: string }>('cloud_vault_pull_workspace', {
+            workspace: ws.currentFolder,
+            vaultDir: settings.cloudVaultDir,
+            passphrase: settings.cloudVaultPassphrase,
+            encrypted: settings.cloudVaultEncrypted,
+            autoWorkspaceSubdir: settings.cloudVaultAutoSubdir,
+            categorizeFiles: settings.cloudVaultCategorizeFiles,
+            maxVersions: settings.syncMaxVersions,
+            triggerReason: '客户端手工执行同步下载',
+          });
+          clearSyncAuthIssue('local_vault');
+          window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
+          window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+          toasts.success(res.message);
+          if (/(?:冲突|conflict)/i.test(res.message || '')) {
+            window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+          }
+        } catch (e) {
+          if (!(await guideManualSyncAuthError('local_vault', e))) {
+            toasts.warning(`Cloud Folder: ${e}`);
+          }
+        }
+      },
+    },
 
     {
       id: 'help.welcomeTour',
       title: 'Open Welcome Tour',
-      hint: 'Open 4 in-memory tutorial tabs (Welcome, Syntax, Slideshow, Shortcuts)',
+      hint: 'Open in-memory tutorial tabs (Welcome, Syntax, Live Edit, Slideshow)',
       run: () => {
         openWelcomeTour();
         toasts.success(settings.language === 'zh' ? '已打开教程' : 'Welcome tour opened');
       },
+    },
+    {
+      id: 'help.tourWelcome',
+      title: 'Welcome Guide',
+      hint: 'Open the Welcome tutorial document',
+      run: () => openWelcomeTourDoc('welcome'),
+    },
+    {
+      id: 'help.tourSyntax',
+      title: 'Markdown Syntax Guide',
+      hint: 'Open the Markdown syntax tutorial document',
+      run: () => openWelcomeTourDoc('syntax'),
+    },
+    {
+      id: 'help.tourLiveEdit',
+      title: 'Live Edit Demo',
+      hint: 'Open the Live Edit tutorial document',
+      run: () => openWelcomeTourDoc('liveEdit'),
+    },
+    {
+      id: 'help.tourSlideshow',
+      title: 'Slideshow Mode Guide',
+      hint: 'Open the Slideshow tutorial document',
+      run: () => openWelcomeTourDoc('slideshow'),
     },
     {
       id: 'help.markdown',

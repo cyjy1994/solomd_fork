@@ -40,7 +40,8 @@ pub enum UploaderConfig {
         /// e.g. `http://127.0.0.1:36677/upload`.
         endpoint: String,
     },
-    /// An arbitrary shell command template containing a `{path}` placeholder.
+    /// An uploader command template containing a `{path}` placeholder. It is
+    /// split into arguments and run directly, never through a shell.
     #[serde(rename_all = "camelCase")]
     Command {
         /// e.g. `picgo upload {path}`.
@@ -367,32 +368,83 @@ async fn upload_picgo(endpoint: &str, path: &str) -> Result<String, String> {
 // Command
 // ---------------------------------------------------------------------------
 
-/// Run a user-supplied shell command template and scrape the resulting URL
-/// from stdout. `{path}` in the template is replaced with the quoted file path;
-/// if the template has no `{path}`, the quoted path is appended.
-fn upload_command(template: &str, path: &str) -> Result<String, String> {
-    // Quote the path so spaces survive the shell. Strip any embedded double
-    // quotes from the path defensively (filenames almost never contain them).
-    let safe_path = path.replace('"', "");
-    let quoted = format!("\"{safe_path}\"");
-    let cmd_str = if template.contains("{path}") {
-        template.replace("{path}", &quoted)
-    } else {
-        format!("{template} {quoted}")
-    };
-
-    let output = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .arg("/C")
-            .arg(&cmd_str)
-            .output()
-    } else {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&cmd_str)
-            .output()
+/// Split a command template into argv tokens. Whitespace separates arguments;
+/// single and double quotes group text (the quotes themselves are removed) and
+/// may appear mid-token (`--file="{path}"`). There is no variable, glob or
+/// escape expansion — what the user typed is what the program receives.
+fn tokenize_command(template: &str) -> Result<Vec<String>, String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    for ch in template.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+                in_token = true;
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+        }
     }
-    .map_err(|e| format!("failed to spawn command: {e}"))?;
+    if let Some(q) = quote {
+        return Err(format!("command template has an unclosed {q} quote"));
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+/// Build the argv for a template. `{path}` is substituted literally inside
+/// whichever token contains it; when the template has no placeholder the path
+/// becomes the final argument. The path is never re-parsed by a shell.
+fn command_argv(template: &str, path: &str) -> Result<Vec<String>, String> {
+    let mut argv = tokenize_command(template)?;
+    if argv.is_empty() {
+        return Err("command template is empty".into());
+    }
+    let mut substituted = false;
+    for arg in &mut argv {
+        if arg.contains("{path}") {
+            *arg = arg.replace("{path}", path);
+            substituted = true;
+        }
+    }
+    if !substituted {
+        argv.push(path.to_string());
+    }
+    Ok(argv)
+}
+
+/// Run a user-supplied uploader command and scrape the resulting URL from
+/// stdout. Arguments are executed directly (no shell), so a filename containing
+/// `$(...)`, backticks, `&`, `|` or quotes is passed through as literal text.
+fn upload_command(template: &str, path: &str) -> Result<String, String> {
+    if path.contains('\0') {
+        return Err("image path contains a NUL byte".into());
+    }
+    let argv = command_argv(template, path)?;
+    let output = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| format!("failed to spawn command: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -661,10 +713,53 @@ async fn upload_s3(p: S3Params<'_>) -> Result<String, String> {
 // GitHub
 // ---------------------------------------------------------------------------
 
+/// #847 — Append a collision suffix (`-1`, `-2`, …) before the file extension
+/// of the final path segment when a target path already exists in the repo.
+fn with_collision_suffix(key: &str, attempt: usize) -> String {
+    if attempt == 0 {
+        return key.to_string();
+    }
+    let (dir, name) = match key.rsplit_once('/') {
+        Some((d, n)) => (Some(d), n),
+        None => (None, key),
+    };
+    let suffixed = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}-{attempt}.{ext}")
+        }
+        _ => format!("{name}-{attempt}"),
+    };
+    match dir {
+        Some(d) if !d.is_empty() => format!("{d}/{suffixed}"),
+        _ => suffixed,
+    }
+}
+
+/// True when the GitHub Contents API rejected a PUT because a file already
+/// exists at the target path (422 missing `sha` / `already exists`, or 409).
+fn is_github_path_collision(status: reqwest::StatusCode, body_text: &str) -> bool {
+    if status == reqwest::StatusCode::CONFLICT {
+        return true;
+    }
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        let extracted = serde_json::from_str::<serde_json::Value>(body_text)
+            .ok()
+            .and_then(|j| j.get("message").and_then(|v| v.as_str()).map(String::from))
+            .unwrap_or_else(|| body_text.to_string());
+        let lower = extracted.to_ascii_lowercase();
+        return lower.contains("\"sha\"")
+            || lower.contains("sha wasn't supplied")
+            || lower.contains("already exists");
+    }
+    false
+}
+
 /// Upload a file into a GitHub repo via the contents API, returning the public
-/// URL served over raw.githubusercontent.com or jsDelivr. A 422 (path already
-/// exists) is surfaced as an error — the frontend mints unique keys so this is
-/// rare.
+/// URL served over raw.githubusercontent.com or jsDelivr.
+///
+/// #847 — When a custom filename template collides with an existing file in
+/// the repo (HTTP 422 missing `sha` / 409), automatically retries with `-1`,
+/// `-2`, … appended before the extension instead of overwriting or failing.
 async fn upload_github(
     repo: &str,
     branch: &str,
@@ -676,27 +771,46 @@ async fn upload_github(
     let bytes = std::fs::read(path).map_err(|e| format!("read file failed: {e}"))?;
     let content_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let filename = basename(path);
+    let client = reqwest::Client::new();
 
-    let body = serde_json::json!({
-        "message": format!("Upload {filename} via SoloMD"),
-        "content": content_b64,
-        "branch": branch,
-    });
+    const MAX_COLLISION_RETRIES: usize = 20;
+    for attempt in 0..=MAX_COLLISION_RETRIES {
+        let candidate_key = with_collision_suffix(key, attempt);
+        let encoded_key = uri_encode(&candidate_key);
+        let body = serde_json::json!({
+            "message": format!("Upload {filename} via SoloMD"),
+            "content": content_b64,
+            "branch": branch,
+        });
 
-    let api_url = format!("https://api.github.com/repos/{repo}/contents/{key}");
-    let res = reqwest::Client::new()
-        .put(&api_url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "SoloMD")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("GitHub request failed: {e}"))?;
+        let api_url = format!("https://api.github.com/repos/{repo}/contents/{encoded_key}");
+        let res = client
+            .put(&api_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "SoloMD")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("GitHub request failed: {e}"))?;
 
-    let status = res.status();
-    if !status.is_success() {
+        let status = res.status();
+        if status.is_success() {
+            if cdn == "jsdelivr" {
+                return Ok(format!(
+                    "https://cdn.jsdelivr.net/gh/{repo}@{branch}/{encoded_key}"
+                ));
+            } else {
+                return Ok(format!(
+                    "https://raw.githubusercontent.com/{repo}/{branch}/{encoded_key}"
+                ));
+            }
+        }
+
         let text = res.text().await.unwrap_or_default();
+        if attempt < MAX_COLLISION_RETRIES && is_github_path_collision(status, &text) {
+            continue;
+        }
         let msg = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|j| j.get("message").and_then(|v| v.as_str()).map(String::from))
@@ -704,11 +818,7 @@ async fn upload_github(
         return Err(format!("GitHub upload failed ({status}): {msg}"));
     }
 
-    if cdn == "jsdelivr" {
-        Ok(format!("https://cdn.jsdelivr.net/gh/{repo}@{branch}/{key}"))
-    } else {
-        Ok(format!("https://raw.githubusercontent.com/{repo}/{branch}/{key}"))
-    }
+    Err("GitHub upload failed: exceeded filename collision retry limit".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -779,5 +889,111 @@ mod tests {
     #[test]
     fn refuses_compressed_svg() {
         assert!(reject_active_svg("/nope/whatever.svgz").is_err());
+    }
+
+    #[test]
+    fn collision_suffix_preserves_directories_and_extensions() {
+        assert_eq!(
+            with_collision_suffix("images/2026/12/shot.png", 0),
+            "images/2026/12/shot.png"
+        );
+        assert_eq!(
+            with_collision_suffix("images/2026/12/shot.png", 1),
+            "images/2026/12/shot-1.png"
+        );
+        assert_eq!(
+            with_collision_suffix("images/2026/12/shot.png", 2),
+            "images/2026/12/shot-2.png"
+        );
+        assert_eq!(
+            with_collision_suffix("images/v1.0/noext", 1),
+            "images/v1.0/noext-1"
+        );
+        assert_eq!(with_collision_suffix("photo.jpeg", 3), "photo-3.jpeg");
+    }
+
+    #[test]
+    fn detects_github_collision_responses_only() {
+        assert!(is_github_path_collision(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"message":"Invalid request.\n\n\"sha\" wasn't supplied."}"#
+        ));
+        assert!(is_github_path_collision(
+            reqwest::StatusCode::CONFLICT,
+            r#"{"message":"conflict"}"#
+        ));
+        assert!(!is_github_path_collision(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"message":"Branch not found"}"#
+        ));
+        assert!(!is_github_path_collision(
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"message":"Bad credentials"}"#
+        ));
+    }
+
+    #[test]
+    fn tokenizes_quotes_and_spaces() {
+        assert_eq!(
+            tokenize_command(r#"picgo upload "my shot.png""#).unwrap(),
+            vec!["picgo", "upload", "my shot.png"]
+        );
+        assert_eq!(
+            tokenize_command("up 'two words' --flag").unwrap(),
+            vec!["up", "two words", "--flag"]
+        );
+        assert_eq!(
+            tokenize_command(r#"--file="{path}""#).unwrap(),
+            vec!["--file={path}"]
+        );
+        assert_eq!(tokenize_command("   ").unwrap(), Vec::<String>::new());
+        assert!(tokenize_command(r#"picgo upload "unclosed"#).is_err());
+    }
+
+    #[test]
+    fn substitutes_path_as_one_argv_element() {
+        let path = r#"C:\Users\me\My Notes\$(touch pwned) `id` & | ;.png"#;
+        let argv = command_argv("picgo upload {path}", path).unwrap();
+        assert_eq!(argv, vec!["picgo", "upload", path]);
+
+        // Placeholder inside a larger token stays inside that one argument.
+        let argv = command_argv(r#"up --file="{path}" --json"#, path).unwrap();
+        assert_eq!(
+            argv,
+            vec!["up".to_string(), format!("--file={path}"), "--json".to_string()]
+        );
+
+        // No placeholder: the path is appended as the final argument.
+        let argv = command_argv("up --json", path).unwrap();
+        assert_eq!(argv, vec!["up", "--json", path]);
+    }
+
+    #[test]
+    fn rejects_empty_and_unterminated_templates() {
+        assert!(command_argv("", "/tmp/a.png").is_err());
+        assert!(command_argv("   ", "/tmp/a.png").is_err());
+        assert!(command_argv(r#"up "oops"#, "/tmp/a.png").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executes_without_a_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("solomd-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("echo-args.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let marker = dir.join("pwned");
+        let path = format!("weird $(touch {}) `id` & | ;.png", marker.display());
+        let url = format!("https://example.com/{}", "ok.png");
+        let template = format!("'{}' {{path}} {url}", script.display());
+        let out = upload_command(&template, &path).unwrap();
+        assert_eq!(out, url);
+        assert!(!marker.exists(), "the path must never be interpreted by a shell");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
